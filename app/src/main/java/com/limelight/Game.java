@@ -311,6 +311,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         }
     };
 
+    private static Game profileSessionOwner;
+
     public static final String EXTRA_HOST = "Host";
     public static final String EXTRA_PORT = "Port";
     public static final String EXTRA_HTTPS_PORT = "HttpsPort";
@@ -428,6 +430,13 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
         // We don't want a title bar
         requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        // A profile bound to this app on this host stands in for the active one for this stream
+        profileSessionOwner = this;
+        ProfilesManager.getInstance().beginSession(ProfilesManager.getInstance().getAppProfileId(this,
+                ProfilesManager.appBindingKey(getIntent().getStringExtra(EXTRA_PC_UUID),
+                        getIntent().getStringExtra(EXTRA_APP_UUID),
+                        getIntent().getIntExtra(EXTRA_APP_ID, StreamConfiguration.INVALID_APP_ID))));
 
         // Read the stream preferences
         prefConfig = PreferenceConfiguration.readPreferences(this);
@@ -2004,6 +2013,13 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         // Destroy the capture provider
         inputCaptureProvider.destroy();
         streamContainer.onDestroy();
+
+        // Hand the preferences back to the active profile, unless a newer stream activity
+        // has already started its own session.
+        if (profileSessionOwner == this) {
+            profileSessionOwner = null;
+            ProfilesManager.getInstance().endSession();
+        }
     }
 
     /**
