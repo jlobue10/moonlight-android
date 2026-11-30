@@ -486,6 +486,7 @@ public class NvHTTP {
         }
 
         details.serverCommands = getServerCmds(serverInfo);
+        details.sleepSupported = getServerSleepAdvertised(serverInfo);
 
         details.pairState = getPairState(serverInfo);
         details.runningGameId = getCurrentGame(serverInfo);
@@ -596,6 +597,136 @@ public class NvHTTP {
     public String getServerVersion(String serverInfo) throws XmlPullParserException, IOException {
         // appversion is present in all supported GFE versions
         return getXmlString(serverInfo, "appversion", true);
+    }
+
+    // Host power actions: an optional paired-HTTPS extension of Vibepollo/Amaterasu hosts
+    // (as in Nonary's moonlight-qt). serverinfo advertises it; the action itself is two
+    // requests, a discovery that returns a one-time token and a POST that spends it. No
+    // app id or streaming state is involved, and neither request carries the uniqueid query.
+    static final class PowerResponse {
+        int status;
+        final java.util.HashMap<String, String> fields = new java.util.HashMap<>();
+    }
+
+    // Strict on purpose: only <root status_code="N"> with its Sleep*/PowerActionVersion
+    // children counts, a repeated field is refused, and truncated XML fails in the parser.
+    static PowerResponse parsePowerResponse(String xml) throws XmlPullParserException, IOException {
+        XmlPullParserFactory factory = XmlPullParserFactory.newInstance();
+        factory.setNamespaceAware(true);
+        XmlPullParser xpp = factory.newPullParser();
+        xpp.setInput(new StringReader(xml));
+
+        PowerResponse response = new PowerResponse();
+        boolean sawRoot = false;
+        int depth = 0;
+        String field = null;
+        StringBuilder text = new StringBuilder();
+        for (int eventType = xpp.getEventType(); eventType != XmlPullParser.END_DOCUMENT; eventType = xpp.next()) {
+            if (eventType == XmlPullParser.START_TAG) {
+                depth++;
+                if (depth == 1) {
+                    String status = xpp.getAttributeValue(XmlPullParser.NO_NAMESPACE, "status_code");
+                    if (!xpp.getName().equals("root") || status == null) {
+                        throw new XmlPullParserException("Malformed power response");
+                    }
+                    try {
+                        response.status = Integer.parseInt(status);
+                    } catch (NumberFormatException e) {
+                        throw new XmlPullParserException("Malformed power response status");
+                    }
+                    sawRoot = true;
+                }
+                else if (depth == 2 && (xpp.getName().startsWith("Sleep") || xpp.getName().equals("PowerActionVersion"))) {
+                    field = xpp.getName();
+                    text.setLength(0);
+                    if (response.fields.containsKey(field)) {
+                        throw new XmlPullParserException("Duplicate power response field");
+                    }
+                }
+                else if (field != null) {
+                    throw new XmlPullParserException("Unexpected element in power response field");
+                }
+            }
+            else if (eventType == XmlPullParser.TEXT) {
+                if (field != null && depth == 2) {
+                    text.append(xpp.getText());
+                }
+            }
+            else if (eventType == XmlPullParser.END_TAG) {
+                if (depth == 2 && field != null) {
+                    response.fields.put(field, text.toString());
+                    field = null;
+                }
+                depth--;
+            }
+        }
+        if (!sawRoot) {
+            throw new XmlPullParserException("Malformed power response");
+        }
+        return response;
+    }
+
+    static boolean isSleepAdvertised(PowerResponse response) {
+        return response.status == 200 &&
+                "1".equals(response.fields.get("PowerActionVersion")) &&
+                "1".equals(response.fields.get("SleepSupported")) &&
+                "1".equals(response.fields.get("SleepAllowed"));
+    }
+
+    public boolean getServerSleepAdvertised(String serverInfo) {
+        try {
+            return isSleepAdvertised(parsePowerResponse(serverInfo));
+        } catch (XmlPullParserException | IOException e) {
+            return false;
+        }
+    }
+
+    // The token is fetched only once the user has confirmed and is never kept for a retry.
+    static String confirmedSleepToken(PowerResponse response) throws HostHttpResponseException {
+        String token = response.fields.get("SleepToken");
+        if (!isSleepAdvertised(response) ||
+                !"1".equals(response.fields.get("SleepAvailable")) ||
+                !"idle-only".equals(response.fields.get("SleepActiveSessionPolicy")) ||
+                token == null || !token.matches("[0-9a-f]{64}")) {
+            throw new HostHttpResponseException(409, "The host cannot sleep now. Check its sleep permission and end all host sessions.");
+        }
+        return token;
+    }
+
+    static boolean isSleepAccepted(PowerResponse response) {
+        return response.status == 202 && "1".equals(response.fields.get("SleepAccepted"));
+    }
+
+    public void requestHostSleep() throws IOException, XmlPullParserException {
+        if (serverCert == null) {
+            throw new IOException("Pair with the host before requesting sleep.");
+        }
+        // Both requests go to the HTTPS endpoint of the paired host; the clients never follow redirects.
+        HttpUrl endpoint = getHttpsUrl(true);
+        OkHttpClient client = performAndroidTlsHack(httpClientLongConnectTimeout);
+
+        String capabilityXml;
+        Request discovery = new Request.Builder()
+                .url(endpoint.newBuilder().addPathSegments("power-actions/v1").build())
+                .get().build();
+        try (Response response = client.newCall(discovery).execute()) {
+            if (response.code() != 200) {
+                throw new HostHttpResponseException(response.code(), "The host rejected sleep discovery.");
+            }
+            capabilityXml = response.body().string();
+        }
+        String token = confirmedSleepToken(parsePowerResponse(capabilityXml));
+
+        Request action = new Request.Builder()
+                .url(endpoint.newBuilder().addPathSegments("power-actions/v1/sleep").addQueryParameter("token", token).build())
+                .post(RequestBody.create("", MediaType.parse("application/x-www-form-urlencoded")))
+                .build();
+        try (Response response = client.newCall(action).execute()) {
+            String acceptanceXml = response.body().string();
+            if (response.code() != 202 || !isSleepAccepted(parsePowerResponse(acceptanceXml))) {
+                throw new HostHttpResponseException(response.code(), "The host did not acknowledge the sleep request.");
+            }
+        }
     }
 
     public boolean getServerSupportsVDisplay(String serverInfo) throws XmlPullParserException, IOException {

@@ -89,6 +89,9 @@ public class ComputerDetails {
     // Server commands
     public List<String> serverCommands;
 
+    // The host advertises the paired-HTTPS sleep action (PowerActionVersion 1) and allows it
+    public boolean sleepSupported;
+
     // Set when these details were polled over plain HTTP after the host's certificate failed to
     // match the pinned one (see ComputerManagerService.tryPollIp()). Transient, never persisted.
     public boolean fromInsecureFallback;
@@ -184,6 +187,7 @@ public class ComputerDetails {
         this.vDisplaySupported = details.vDisplaySupported;
 
         this.serverCommands = details.serverCommands;
+        this.sleepSupported = details.sleepSupported;
     }
 
     @NonNull

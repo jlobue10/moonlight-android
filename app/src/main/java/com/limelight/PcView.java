@@ -134,6 +134,7 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
     private final static int FULL_APP_LIST_ID = 9;
     private final static int TEST_NETWORK_ID = 10;
     private final static int GAMESTREAM_EOL_ID = 11;
+    private final static int SLEEP_ID = 12;
     private final static int OPEN_MANAGEMENT_PAGE_ID = 20;
     private final static int PAIR_ID_OTP = 21;
 
@@ -463,6 +464,13 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
             }
 
             menu.add(Menu.NONE, FULL_APP_LIST_ID, 4, getResources().getString(R.string.pcview_menu_app_list));
+
+            // Hosts only sleep while idle, and an advertisement read over the plain-HTTP
+            // fallback is not one to act on.
+            if (computer.details.sleepSupported && computer.details.runningGameId == 0 &&
+                    !computer.details.fromInsecureFallback) {
+                menu.add(Menu.NONE, SLEEP_ID, 4, getResources().getString(R.string.pcview_menu_sleep_pc));
+            }
         }
 
         menu.add(Menu.NONE, TEST_NETWORK_ID, 5, getResources().getString(R.string.pcview_menu_test_network));
@@ -689,6 +697,47 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
         }).start();
     }
 
+    private void doSleep(final ComputerDetails computer) {
+        if (computer.state == ComputerDetails.State.OFFLINE || computer.activeAddress == null) {
+            Toast.makeText(PcView.this, getResources().getString(R.string.error_pc_offline), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (managerBinder == null) {
+            Toast.makeText(PcView.this, getResources().getString(R.string.error_manager_not_running), Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        Toast.makeText(PcView.this, getResources().getString(R.string.pcview_sleep_requesting), Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String message;
+                try {
+                    NvHTTP httpConn = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(computer),
+                            computer.httpsPort, managerBinder.getUniqueId(), computer.serverCert,
+                            PlatformBinding.getCryptoProvider(PcView.this));
+                    httpConn.requestHostSleep();
+                    message = getResources().getString(R.string.pcview_sleep_success);
+                } catch (UnknownHostException e) {
+                    message = getResources().getString(R.string.error_unknown_host);
+                } catch (FileNotFoundException e) {
+                    message = getResources().getString(R.string.error_404);
+                } catch (XmlPullParserException | IOException e) {
+                    message = e.getMessage();
+                    e.printStackTrace();
+                }
+
+                final String toastMessage = message;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        UiHelper.toastSafe(PcView.this, toastMessage, Toast.LENGTH_LONG);
+                    }
+                });
+            }
+        }).start();
+    }
+
     private void doUnpair(final ComputerDetails computer) {
         if (computer.state == ComputerDetails.State.OFFLINE || computer.activeAddress == null) {
             Toast.makeText(PcView.this, getResources().getString(R.string.error_pc_offline), Toast.LENGTH_SHORT).show();
@@ -778,6 +827,19 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
 
             case WOL_ID:
                 doWakeOnLan(computer.details);
+                return true;
+
+            case SLEEP_ID:
+                if (ActivityManager.isUserAMonkey()) {
+                    LimeLog.info("Ignoring sleep PC request from monkey");
+                    return true;
+                }
+                UiHelper.displaySleepConfirmationDialog(this, computer.details, new Runnable() {
+                    @Override
+                    public void run() {
+                        doSleep(computer.details);
+                    }
+                }, null);
                 return true;
 
             case DELETE_ID:
