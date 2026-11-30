@@ -1557,6 +1557,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     }
 
     // Flip stats windows roughly every second
+    // Frame arrival intervals for the overlay's frametime line
+    private final FrameTimeGraph frameTimeGraph = new FrameTimeGraph();
+
     private void flipStatsWindowIfDue() {
         if (SystemClock.uptimeMillis() >= activeWindowVideoStats.measurementStartTimestamp + 1000) {
             if (prefs.enablePerfOverlay || prefs.enablePerfLogging) {
@@ -1676,6 +1679,13 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                 (float)lastTwo.totalHostProcessingLatency / 10 / lastTwo.framesWithHostProcessingLatency)).append('\n');
                     }
                     sb.append(context.getString(R.string.perf_overlay_dectime, decodeTimeMs));
+                    if (prefs.perfOverlayFrametimeGraph) {
+                        String graph = frameTimeGraph.render(prefs.fps);
+                        if (!graph.isEmpty()) {
+                            sb.append('\n').append(context.getString(R.string.perf_overlay_frametimes,
+                                    1000f / prefs.fps, frameTimeGraph.worstUs() / 1000f, graph));
+                        }
+                    }
                 }
                 String fullLog = sb.toString();
                 if(prefs.enablePerfOverlay) {
@@ -2013,6 +2023,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
         activeWindowVideoStats.totalFramesReceived++;
         activeWindowVideoStats.totalFrames++;
+        frameTimeGraph.onFrame(receiveTimeUs);
 
         if (!FRAME_RENDER_TIME_ONLY) {
             // Count time from first packet received to enqueue time as receive time
@@ -2127,6 +2138,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         activeWindowVideoStats.totalHostProcessingLatency += frameHostProcessingLatency;
         activeWindowVideoStats.totalFramesReceived++;
         activeWindowVideoStats.totalFrames++;
+        frameTimeGraph.onFrame(receiveTimeUs);
 
         int lostPackets = 0;
         if (packets != null) {

@@ -141,6 +141,9 @@
     <string name="perf_overlay_pyrowave_loss">PyroWave packet loss: %1$d frames decoded partially, %2$d dropped</string>
     <string name="perf_overlay_netlatency">Average network latency: %1$d ms (variance: %2$d ms)</string>
     <string name="perf_overlay_capturelatency">Host capture to client receive: %1$.1f ms (±%2$.1f ms)</string>
+    <string name="perf_overlay_frametimes">Frame times (%1$.1f ms nominal, worst %2$.1f ms): %3$s</string>
+    <string name="title_checkbox_perf_overlay_frametime_graph">Show frametime graph</string>
+    <string name="summary_checkbox_perf_overlay_frametime_graph">Add a line to the full performance stats that draws the arrival interval of the last 48 frames. Even bars mean smooth delivery; a tall bar is a late frame. Not shown in Lite mode.</string>
     <string name="perf_overlay_dectime">Average decoding time: %1$.2f ms</string>
     <string name="perf_overlay_drawdelay"> Delay: %1$.2f ms</string>
 

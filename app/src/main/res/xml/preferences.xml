@@ -1174,6 +1174,13 @@
             android:summary="@string/summary_checkbox_enable_perf_overlay_bottom"
             android:title="@string/title_checkbox_enable_perf_overlay_bottom"
             app:iconSpaceReserved="false" />
+        <CheckBoxPreference
+            android:defaultValue="false"
+            android:dependency="checkbox_enable_perf_overlay"
+            android:key="checkbox_perf_overlay_frametime_graph"
+            android:summary="@string/summary_checkbox_perf_overlay_frametime_graph"
+            android:title="@string/title_checkbox_perf_overlay_frametime_graph"
+            app:iconSpaceReserved="false" />
 
         <CheckBoxPreference
             android:defaultValue="false"
