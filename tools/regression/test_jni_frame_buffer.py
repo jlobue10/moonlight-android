@@ -53,6 +53,9 @@ static int intCreates, pwSubmissions, pwLength, pwCount, pwCritical, stagedCount
 static jint stagedInts[64];
 #define ANDROID_LOG_INFO 4
 static int __android_log_print(int prio,const char* tag,const char* fmt,...){(void)prio;(void)tag;(void)fmt;return 0;}
+// Capture timing is sampled per submitted frame; it has no part in buffer ownership.
+static int captureTimingNotes;
+static void noteCaptureTiming(PDECODE_UNIT decodeUnit){(void)decodeUnit;++captureTimingNotes;}
 const char* LiGetHostPyroWaveBitstreamId(void){return PYROWAVE_BITSTREAM_ID;}
 typedef struct OpusMSDecoder OpusMSDecoder;
 static OpusMSDecoder* Decoder;

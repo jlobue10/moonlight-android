@@ -1664,6 +1664,11 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     }
                     sb.append(context.getString(R.string.perf_overlay_netlatency,
                             (int)(rttInfo >> 32), (int)rttInfo)).append('\n');
+                    long captureLatency = MoonBridge.takeHostCaptureLatency();
+                    if (captureLatency >= 0) {
+                        sb.append(context.getString(R.string.perf_overlay_capturelatency,
+                                (captureLatency >> 32) / 1000f, (captureLatency & 0xFFFFFFFFL) / 1000f)).append('\n');
+                    }
                     if (lastTwo.framesWithHostProcessingLatency > 0) {
                         sb.append(context.getString(R.string.perf_overlay_hostprocessinglatency,
                                 (float)lastTwo.minHostProcessingLatency / 10,
