@@ -49,7 +49,13 @@ Java_com_limelight_nvstream_jni_MoonBridge_sendMultiControllerInput(JNIEnv *env,
                                                            jbyte leftTrigger, jbyte rightTrigger,
                                                            jshort leftStickX, jshort leftStickY,
                                                            jshort rightStickX, jshort rightStickY) {
-    LiSendMultiControllerEvent(controllerNumber, activeGamepadMask, buttonFlags,
+    // The core takes uint8_t/uint16_t since upstream a1aa0a1 and reduces any number into
+    // its 16-slot table, so a negative or oversized number from Java would silently alias
+    // another controller's slot. Drop it here instead.
+    if (controllerNumber < 0 || controllerNumber > UINT8_MAX) {
+        return;
+    }
+    LiSendMultiControllerEvent((uint8_t)controllerNumber, (uint16_t)activeGamepadMask, buttonFlags,
         leftTrigger, rightTrigger, leftStickX, leftStickY, rightStickX, rightStickY);
 }
 

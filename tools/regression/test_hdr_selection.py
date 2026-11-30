@@ -63,6 +63,10 @@ static int choose(int formats, int modes) {
   modes&SCM_PYROWAVE?"a=rtpmap:99 PYROWAVE/90000\r\na=x-ss-pyrowave.bitstream:" LI_PYROWAVE_BITSTREAM_ID "\r\n":"");
  struct {char *payload;int payloadLength;} resp={sdp,(int)strlen(sdp)},*response=&resp;
  int format=0;
+ // The per-launch offer rule (Nonary 6f05ee8) only applies to an Amaterasu session line, which
+ // this SDP never has; its outputs still need somewhere to go.
+ _Bool versionFallback=0,*pyrowaveVersionFallback=&versionFallback;
+ char hostPyroWaveBitstreamId[32]="";
  NATIVE_SELECTION
  return format;
 }
