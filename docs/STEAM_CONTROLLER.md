@@ -347,7 +347,7 @@ pulse on-time x2.0, master gain setting 76=+6 dB`) and the 10 s summary counts t
 reports (`boosted x52`). Suggested order on the headset: master gain +12 alone (if it works,
 done); otherwise boost +6 with pulse 2x, then adjust each to taste.
 
-### Bluetooth pad re-timing (after 20.6.0, not yet confirmed on hardware)
+### 20.6.1: Bluetooth pad re-timing (not yet confirmed on hardware)
 
 Two reports describe the same thing: a pad used as a mouse over Bluetooth feels accelerated
 (20.5.3, sensitivity at its minimum, acceleration off), and with Steam's trackball mode on the
