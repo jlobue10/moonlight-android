@@ -45,6 +45,7 @@ public final class SteamControllerBleManager {
     private final int masterGainDb;
     private final boolean hapticSelfTest;
     private final boolean stickRim;
+    private final boolean padSmoothing;
     private final Map<String, SteamControllerBle> drivers = new HashMap<>();
     private int nextDeviceId = BASE_DEVICE_ID;
     private BroadcastReceiver aclReceiver;
@@ -52,7 +53,7 @@ public final class SteamControllerBleManager {
     public SteamControllerBleManager(Context context, UsbDriverListener listener, boolean motionEnabled,
                                      boolean splitPads, int gripsMode, int rumbleHoldMs, int rumbleMethod,
                                      int hapticBoostDb, int pulseScalePercent, int masterGainDb, boolean hapticSelfTest,
-                                     boolean stickRim) {
+                                     boolean stickRim, boolean padSmoothing) {
         this.context = context.getApplicationContext();
         this.listener = listener;
         this.motionEnabled = motionEnabled;
@@ -65,6 +66,7 @@ public final class SteamControllerBleManager {
         this.masterGainDb = masterGainDb;
         this.hapticSelfTest = hapticSelfTest;
         this.stickRim = stickRim;
+        this.padSmoothing = padSmoothing;
     }
 
     /** Maps the steam_controller_rumble_hold preference value (milliseconds, "0" = unlimited). */
@@ -228,7 +230,7 @@ public final class SteamControllerBleManager {
             }
             return;
         }
-        SteamControllerBle driver = new SteamControllerBle(nextDeviceId++, listener, context, device, motionEnabled, splitPads, gripsMode, rumbleHoldMs, rumbleMethod, hapticBoostDb, pulseScalePercent, masterGainDb, hapticSelfTest, stickRim);
+        SteamControllerBle driver = new SteamControllerBle(nextDeviceId++, listener, context, device, motionEnabled, splitPads, gripsMode, rumbleHoldMs, rumbleMethod, hapticBoostDb, pulseScalePercent, masterGainDb, hapticSelfTest, stickRim, padSmoothing);
         drivers.put(address, driver);
         if (!driver.start()) {
             drivers.remove(address);

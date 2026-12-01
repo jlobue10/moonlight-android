@@ -116,7 +116,7 @@ public class BleRegression {
    public void deviceRemoved(AbstractController c){} public void deviceAdded(AbstractController c){added++;}
    public void reportControllerBattery(int i,byte s,byte p){batteryState=s;batteryPercent=p;}
    public void reportControllerSteamAttributes(int i,com.limelight.nvstream.input.SteamControllerAttributes a){attrs.add(a);}
-  },new Context(),device,false,false,0,0,0,boostDb,pulseScale,masterGainDb,selfTest,false);return d;
+  },new Context(),device,false,false,0,0,0,boostDb,pulseScale,masterGainDb,selfTest,false,false);return d;
  }
  static SteamControllerBle make()throws Exception{SteamControllerBle d=create(new BluetoothDevice());d.start();return d;}
  static BluetoothGattCharacteristic command(){return new BluetoothGattCharacteristic("100f6c34-1735-4313-b402-38567131e5f3",BluetoothGattCharacteristic.PROPERTY_WRITE|BluetoothGattCharacteristic.PROPERTY_READ);}
@@ -1144,7 +1144,7 @@ import java.util.*;import android.bluetooth.*;import android.content.*;import an
 public class ManagerHarness {
  private static final String[] NAME_HINTS = {"steam controller", "steam ctrl", "steamcontroller"};
  public final Map<String,SteamControllerBle> drivers=new HashMap<>();int nextDeviceId;
- public Context context=new Context();UsbDriverListener listener;boolean motionEnabled,splitPads,stickRim;
+ public Context context=new Context();UsbDriverListener listener;boolean motionEnabled,splitPads,stickRim,padSmoothing;
  int gripsMode,rumbleHoldMs,rumbleMethod,hapticBoostDb,pulseScalePercent,masterGainDb;boolean hapticSelfTest;BroadcastReceiver aclReceiver;
  static boolean hasPermission(Context c){return true;}
  public void start(BluetoothDevice d){startDriver(d);}
@@ -1166,6 +1166,7 @@ with tempfile.TemporaryDirectory(prefix='ble-regression-') as directory:
     sources = list(work.rglob('*.java')) + [JAVA/p for p in (
         'com/limelight/binding/input/driver/AbstractController.java',
         'com/limelight/binding/input/driver/SteamControllerInput.java',
+        'com/limelight/binding/input/driver/SteamPadSmoother.java',
         'com/limelight/binding/input/driver/UsbDriverListener.java',
         'com/limelight/nvstream/input/ControllerPacket.java',
         'com/limelight/nvstream/input/SteamControllerAttributes.java')]

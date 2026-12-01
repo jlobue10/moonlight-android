@@ -7,7 +7,11 @@ import com.limelight.LimeLog;
 import com.limelight.nvstream.input.ControllerPacket;
 import com.limelight.nvstream.input.SteamControllerAttributes;
 import com.limelight.nvstream.jni.MoonBridge;
+import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 
 /** Shared SC2026 input mapping for the BLE and USB/puck transports. */
 public abstract class SteamControllerInput extends AbstractController {
@@ -110,11 +114,33 @@ public abstract class SteamControllerInput extends AbstractController {
     protected boolean leftPadTouched, rightPadTouched;
     // Last forwarded pad position per pad, to skip MOVE packets that carry no change.
     private final float[] lastTouchX = new float[2], lastTouchY = new float[2], lastTouchPressure = new float[2];
+    // Pad re-timing for a slow link (see SteamPadSmoother): null forwards every pad sample as it
+    // arrives. The planner is guarded by its own monitor. A worker thread takes the planned
+    // events when they come due and is the only caller that forwards them, so they reach the
+    // host in order; it holds padEmitLock from the take to the last forwarded event, which lets
+    // the link-loss path wait for an event in flight before it settles the touches itself.
+    private final SteamPadSmoother padSmoother;
+    private final ReentrantLock padEmitLock = new ReentrantLock();
+    private Thread padWorker;                       // guarded by padSmoother
+    private final int[] padLogSmoothedMoves = new int[2];   // guarded by padSmoother
+    private static final long PAD_WORKER_IDLE_NS = 2_000_000_000L;
+    private static final long PAD_EMIT_WAIT_MS = 50;
+    // The link's state-report interval, smoothed (reports arrive whether or not anything moved).
+    private long stateIntervalNs, lastStateNs;
 
     protected SteamControllerInput(int deviceId, UsbDriverListener listener, int productId,
                                    Context context, String calibrationKey, String transportName,
                                    boolean motionEnabled, boolean splitPads, int gripsMode, boolean stickRim) {
+        this(deviceId, listener, productId, context, calibrationKey, transportName,
+                motionEnabled, splitPads, gripsMode, stickRim, false);
+    }
+
+    protected SteamControllerInput(int deviceId, UsbDriverListener listener, int productId,
+                                   Context context, String calibrationKey, String transportName,
+                                   boolean motionEnabled, boolean splitPads, int gripsMode, boolean stickRim,
+                                   boolean padSmoothing) {
         super(deviceId, listener, 0x28DE, productId);
+        this.padSmoother = padSmoothing ? new SteamPadSmoother() : null;
         this.inputContext = context.getApplicationContext();
         this.calibrationKey = calibrationKey;
         this.transportName = transportName;
@@ -134,9 +160,47 @@ public abstract class SteamControllerInput extends AbstractController {
 
     /** Sends an UP for every pad touch the host still thinks is down; both transports call this on link loss. */
     protected void releaseTouches() {
-        if (leftPadTouched) reportTouch((byte) 0, MoonBridge.LI_TOUCH_EVENT_UP, 0, 0, 0, 0);
-        if (rightPadTouched) reportTouch(splitPads ? (byte) 0 : (byte) 1, MoonBridge.LI_TOUCH_EVENT_UP, splitPads ? 1 : 0, 0, 0, 0);
+        if (padSmoother != null) {
+            // What the host holds down is what the worker has forwarded, not what was sampled.
+            boolean exclusive = lockPadEmit();
+            try {
+                int held;
+                synchronized (padSmoother) {
+                    held = padSmoother.clear();
+                }
+                if ((held & 1) != 0) forwardPad(0, MoonBridge.LI_TOUCH_EVENT_UP, 0, 0, 0);
+                if ((held & 2) != 0) forwardPad(1, MoonBridge.LI_TOUCH_EVENT_UP, 0, 0, 0);
+            } finally {
+                if (exclusive) padEmitLock.unlock();
+            }
+            leftPadTouched = rightPadTouched = false;
+            return;
+        }
+        if (leftPadTouched) forwardPad(0, MoonBridge.LI_TOUCH_EVENT_UP, 0, 0, 0);
+        if (rightPadTouched) forwardPad(1, MoonBridge.LI_TOUCH_EVENT_UP, 0, 0, 0);
         leftPadTouched = rightPadTouched = false;
+    }
+
+    /**
+     * Split mode: both pads are fingers 0/1 on touchpad 0, each confined to its half.
+     * Dual mode: pad 0/1 with finger 0 each (needs a host that knows LI_CCAP_DUAL_TOUCHPAD;
+     * common-c drops touchpad 1 on hosts without the feature).
+     */
+    private void forwardPad(int pad, byte eventType, float x, float y, float pressure) {
+        reportTouch(splitPads ? (byte) 0 : (byte) pad, eventType, splitPads ? pad : 0, x, y, pressure);
+    }
+
+    /**
+     * Waits for the worker to finish forwarding what it took. Bounded: the caller may hold a lock
+     * the listener wants, in which case the worker cannot finish and the caller goes ahead.
+     */
+    private boolean lockPadEmit() {
+        try {
+            return padEmitLock.tryLock(PAD_EMIT_WAIT_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 
     @Override
@@ -202,6 +266,16 @@ public abstract class SteamControllerInput extends AbstractController {
      * (reports decoded before the controller was announced), so the next report sends a DOWN.
      */
     protected void forgetTouches() {
+        if (padSmoother != null) {
+            boolean exclusive = lockPadEmit();
+            try {
+                synchronized (padSmoother) {
+                    padSmoother.clear();
+                }
+            } finally {
+                if (exclusive) padEmitLock.unlock();
+            }
+        }
         leftPadTouched = rightPadTouched = false;
         for (int pad = 0; pad < 2; pad++) {
             lastTouchX[pad] = lastTouchY[pad] = lastTouchPressure[pad] = 0;
@@ -313,8 +387,17 @@ public abstract class SteamControllerInput extends AbstractController {
         // Touchpads: normalised 0..1 with (0,0) top-left, as SDL does; pressure 0..1
         boolean lTouch = bit(buttons, BTN_LPAD_TOUCH);
         boolean rTouch = bit(buttons, BTN_RPAD_TOUCH);
-        leftPadTouched = updatePad((byte) 0, leftPadTouched, lTouch, s16(p, offset + 17 + (timestampedPads ? 2 : 0)), s16(p, offset + 19 + (timestampedPads ? 2 : 0)), u16(p, offset + 21 + (timestampedPads ? 2 : 0)));
-        rightPadTouched = updatePad((byte) 1, rightPadTouched, rTouch, s16(p, offset + 23 + (timestampedPads ? 2 : 0)), s16(p, offset + 25 + (timestampedPads ? 2 : 0)), u16(p, offset + 27 + (timestampedPads ? 2 : 0)));
+        long nowNs = System.nanoTime();
+        if (lastStateNs != 0) {
+            long sinceLast = nowNs - lastStateNs;
+            // A gap this long is a stall or a reconnect, not the link's cadence.
+            if (sinceLast > 0 && sinceLast < 100_000_000L) {
+                stateIntervalNs = stateIntervalNs == 0 ? sinceLast : stateIntervalNs + (sinceLast - stateIntervalNs) / 8;
+            }
+        }
+        lastStateNs = nowNs;
+        leftPadTouched = updatePad((byte) 0, leftPadTouched, lTouch, s16(p, offset + 17 + (timestampedPads ? 2 : 0)), s16(p, offset + 19 + (timestampedPads ? 2 : 0)), u16(p, offset + 21 + (timestampedPads ? 2 : 0)), nowNs);
+        rightPadTouched = updatePad((byte) 1, rightPadTouched, rTouch, s16(p, offset + 23 + (timestampedPads ? 2 : 0)), s16(p, offset + 25 + (timestampedPads ? 2 : 0)), u16(p, offset + 27 + (timestampedPads ? 2 : 0)), nowNs);
         trackPads();
 
         if (motionEnabled) {
@@ -369,12 +452,7 @@ public abstract class SteamControllerInput extends AbstractController {
         imuLogReports = imuLogRepeated = imuLogPeakGyro = 0;
     }
 
-    private boolean updatePad(byte pad, boolean wasTouched, boolean touched, short rawX, short rawY, int rawPressure) {
-        // Split mode: both pads are fingers 0/1 on touchpad 0, each confined to its half.
-        // Dual mode: pad 0/1 with finger 0 each (needs a host that knows LI_CCAP_DUAL_TOUCHPAD;
-        // common-c drops touchpad 1 on hosts without the feature).
-        byte touchpadIndex = splitPads ? 0 : pad;
-        int pointerId = splitPads ? pad : 0;
+    private boolean updatePad(byte pad, boolean wasTouched, boolean touched, short rawX, short rawY, int rawPressure, long nowNs) {
         if (touched) {
             float x = rawX / 65536f + 0.5f;
             float y = -rawY / 65536f + 0.5f;
@@ -400,12 +478,94 @@ public abstract class SteamControllerInput extends AbstractController {
             lastTouchX[pad] = x;
             lastTouchY[pad] = y;
             lastTouchPressure[pad] = pressure;
-            reportTouch(touchpadIndex, wasTouched ? MoonBridge.LI_TOUCH_EVENT_MOVE : MoonBridge.LI_TOUCH_EVENT_DOWN, pointerId, x, y, pressure);
+            if (padSmoother != null) {
+                planPad(pad, nowNs, true, x, y, pressure);
+            } else {
+                forwardPad(pad, wasTouched ? MoonBridge.LI_TOUCH_EVENT_MOVE : MoonBridge.LI_TOUCH_EVENT_DOWN, x, y, pressure);
+            }
         } else if (wasTouched) {
             padLogUps[pad]++;
-            reportTouch(touchpadIndex, MoonBridge.LI_TOUCH_EVENT_UP, pointerId, 0, 0, 0);
+            if (padSmoother != null) {
+                planPad(pad, nowNs, false, 0, 0, 0);
+            } else {
+                forwardPad(pad, MoonBridge.LI_TOUCH_EVENT_UP, 0, 0, 0);
+            }
         }
         return touched;
+    }
+
+    /** Hands a pad sample to the planner and makes sure the worker is there to forward its events. */
+    private void planPad(int pad, long nowNs, boolean touched, float x, float y, float pressure) {
+        synchronized (padSmoother) {
+            padSmoother.sample(pad, nowNs, stateIntervalNs, touched, x, y, pressure);
+            if (!padSmoother.hasPending()) {
+                return;
+            }
+            if (padWorker == null) {
+                padWorker = new Thread(this::runPadWorker, "SteamPadSmoother");
+                padWorker.setDaemon(true);
+                padWorker.setPriority(Thread.MAX_PRIORITY);
+                padWorker.start();
+            } else {
+                LockSupport.unpark(padWorker);
+            }
+        }
+    }
+
+    /**
+     * Forwards the planned pad events when they come due. Started on demand and gone again after
+     * PAD_WORKER_IDLE_NS without work, so there is nothing to stop when the link or the stream ends.
+     */
+    private void runPadWorker() {
+        long idleSinceNs = System.nanoTime();
+        try {
+            for (;;) {
+                long waitNs = 0;
+                padEmitLock.lock();
+                try {
+                    List<SteamPadSmoother.Event> due;
+                    synchronized (padSmoother) {
+                        long nowNs = System.nanoTime();
+                        due = padSmoother.take(nowNs);
+                        if (!due.isEmpty()) {
+                            idleSinceNs = nowNs;
+                            for (SteamPadSmoother.Event event : due) {
+                                if (event.type == SteamPadSmoother.MOVE) padLogSmoothedMoves[event.pad]++;
+                            }
+                        } else {
+                            long nextNs = padSmoother.nextDueNs();
+                            if (nextNs != Long.MAX_VALUE) {
+                                waitNs = nextNs - nowNs;
+                            } else if (nowNs - idleSinceNs >= PAD_WORKER_IDLE_NS) {
+                                padWorker = null;
+                                return;
+                            } else {
+                                waitNs = PAD_WORKER_IDLE_NS - (nowNs - idleSinceNs);
+                            }
+                        }
+                    }
+                    for (SteamPadSmoother.Event event : due) {
+                        byte type = event.type == SteamPadSmoother.DOWN ? MoonBridge.LI_TOUCH_EVENT_DOWN
+                                : event.type == SteamPadSmoother.UP ? MoonBridge.LI_TOUCH_EVENT_UP
+                                : MoonBridge.LI_TOUCH_EVENT_MOVE;
+                        try {
+                            forwardPad(event.pad, type, event.x, event.y, event.pressure);
+                        } catch (RuntimeException e) {
+                            LimeLog.warning("Steam Controller " + transportName + ": pad event not forwarded: " + e);
+                        }
+                    }
+                } finally {
+                    padEmitLock.unlock();
+                }
+                if (waitNs > 0) {
+                    LockSupport.parkNanos(padSmoother, waitNs);
+                }
+            }
+        } finally {
+            synchronized (padSmoother) {
+                if (padWorker == Thread.currentThread()) padWorker = null;
+            }
+        }
     }
 
     /** Pad diagnostics: see the field comment on padLogDueMs. Called once per state report. */
@@ -438,7 +598,22 @@ public abstract class SteamControllerInput extends AbstractController {
                         padLogMoves[pad] > 0 ? padLogPath[pad] / padLogMoves[pad] / 655.36 : 0d, padLogMaxStep[pad] / 655.36,
                         padLogPath[pad] / 65536d));
             }
+            if (padSmoother != null) {
+                int leftSent, rightSent;
+                synchronized (padSmoother) {
+                    leftSent = padLogSmoothedMoves[0];
+                    rightSent = padLogSmoothedMoves[1];
+                }
+                sb.append(String.format(Locale.ROOT,
+                        "; pad re-timing on: link interval %.1f ms, %d steps per sample, moves forwarded to the host left %d right %d",
+                        stateIntervalNs / 1e6, SteamPadSmoother.stepsFor(stateIntervalNs), leftSent, rightSent));
+            }
             LimeLog.info(sb.toString());
+        }
+        if (padSmoother != null) {
+            synchronized (padSmoother) {
+                padLogSmoothedMoves[0] = padLogSmoothedMoves[1] = 0;
+            }
         }
         padLogDueMs = now + 10_000;
         padLogStateReports = 0;
