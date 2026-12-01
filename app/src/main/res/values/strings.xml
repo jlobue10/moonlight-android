@@ -33,6 +33,10 @@
     <string name="pcview_menu_pair_pc_otp">OTP Pair</string>
     <string name="pcview_menu_unpair_pc">Unpair</string>
     <string name="pcview_menu_send_wol">Send Wake-On-LAN request</string>
+    <string name="pcview_menu_sleep_pc">Put PC to sleep</string>
+    <string name="pcview_sleep_confirmation">Put this PC to sleep? It can be woken again with Wake-On-LAN if the PC supports it.</string>
+    <string name="pcview_sleep_requesting">Asking the PC to sleep…</string>
+    <string name="pcview_sleep_success">The PC accepted the sleep request</string>
     <string name="pcview_menu_delete_pc">Delete PC</string>
     <string name="pcview_menu_test_network">Test Network Connection</string>
     <string name="pcview_menu_details">View Details</string>
@@ -136,6 +140,10 @@
     <string name="perf_overlay_netdrops">Frames dropped by your network connection: %1$.2f%%</string>
     <string name="perf_overlay_pyrowave_loss">PyroWave packet loss: %1$d frames decoded partially, %2$d dropped</string>
     <string name="perf_overlay_netlatency">Average network latency: %1$d ms (variance: %2$d ms)</string>
+    <string name="perf_overlay_capturelatency">Host capture to client receive: %1$.1f ms (±%2$.1f ms)</string>
+    <string name="perf_overlay_frametimes">Frame times (%1$.1f ms nominal, worst %2$.1f ms): %3$s</string>
+    <string name="title_checkbox_perf_overlay_frametime_graph">Show frametime graph</string>
+    <string name="summary_checkbox_perf_overlay_frametime_graph">Add a line to the full performance stats that draws the arrival interval of the last 48 frames. Even bars mean smooth delivery; a tall bar is a late frame. Not shown in Lite mode.</string>
     <string name="perf_overlay_dectime">Average decoding time: %1$.2f ms</string>
     <string name="perf_overlay_drawdelay"> Delay: %1$.2f ms</string>
 
@@ -167,6 +175,8 @@
     <string name="applist_menu_export_launcher">Export Launcher File</string>
     <string name="applist_menu_tv_channel">Add to Channel</string>
     <string name="applist_menu_hide_app">Hide App</string>
+    <string name="applist_menu_stream_profile">Stream profile…</string>
+    <string name="applist_stream_profile_default">Active profile (default)</string>
     <string name="applist_refresh_title">App List</string>
     <string name="applist_refresh_msg">Refreshing apps…</string>
     <string name="applist_refresh_error_title">Error</string>

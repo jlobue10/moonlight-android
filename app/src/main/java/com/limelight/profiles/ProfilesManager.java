@@ -214,6 +214,64 @@ public class ProfilesManager {
         saveIfPossible();
     }
 
+    // Per-app bindings: a profile chosen for one app on one host stands in for the active
+    // profile while that app is streaming, so a game can carry its own resolution, frame
+    // rate, bitrate and HDR choice. The binding lives outside profiles.json; one that
+    // names a deleted profile simply resolves to nothing.
+    private static final String APP_BINDINGS_PREFS = "app_profile_bindings";
+    private UUID sessionProfileId;
+
+    public static String appBindingKey(String hostUuid, String appUuid, int appId) {
+        if (hostUuid == null || hostUuid.isEmpty()) {
+            return null;
+        }
+        return hostUuid + ":" + (appUuid != null && !appUuid.isEmpty() ? appUuid : Integer.toString(appId));
+    }
+
+    public UUID getAppProfileId(Context context, String bindingKey) {
+        if (bindingKey == null) {
+            return null;
+        }
+        String stored = context.getSharedPreferences(APP_BINDINGS_PREFS, Context.MODE_PRIVATE).getString(bindingKey, null);
+        if (stored == null) {
+            return null;
+        }
+        try {
+            UUID id = UUID.fromString(stored);
+            return profiles.containsKey(id) ? id : null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    public void setAppProfileId(Context context, String bindingKey, UUID profileId) {
+        if (bindingKey == null) {
+            return;
+        }
+        SharedPreferences.Editor editor = context.getSharedPreferences(APP_BINDINGS_PREFS, Context.MODE_PRIVATE).edit();
+        if (profileId == null) {
+            editor.remove(bindingKey);
+        } else {
+            editor.putString(bindingKey, profileId.toString());
+        }
+        editor.apply();
+    }
+
+    // Called by the stream activity around its lifetime. A null or unknown id leaves the active profile in charge.
+    public void beginSession(UUID profileId) {
+        sessionProfileId = profileId != null && profiles.containsKey(profileId) ? profileId : null;
+    }
+
+    public void endSession() {
+        sessionProfileId = null;
+    }
+
+    // The profile whose options overlay the preferences right now
+    private SettingsProfile getEffective() {
+        SettingsProfile session = sessionProfileId == null ? null : profiles.get(sessionProfileId);
+        return session != null ? session : getActive();
+    }
+
     public SettingsProfile getActive() {
         return activeProfileId == null ? null : profiles.get(activeProfileId);
     }
@@ -252,7 +310,7 @@ public class ProfilesManager {
      */
     public SharedPreferences getOverlayingSharedPreferences(Context context) {
         SharedPreferences base = androidx.preference.PreferenceManager.getDefaultSharedPreferences(context);
-        SettingsProfile active = getActive();
+        SettingsProfile active = getEffective();
         if (active == null || active.getOptions() == null) {
             return base;
         }

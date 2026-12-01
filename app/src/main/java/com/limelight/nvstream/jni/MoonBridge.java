@@ -502,6 +502,11 @@ public class MoonBridge {
     // The RTT is in the top 32 bits, and the RTT variance is in the bottom 32 bits
     public static native long getEstimatedRttInfo();
 
+    // Host capture to first-packet-received latency averaged since the last call: the
+    // average is in the top 32 bits and the clock uncertainty in the bottom 32 bits,
+    // both in microseconds. -1 when the host does not send capture timestamps.
+    public static native long takeHostCaptureLatency();
+
     public static native String getLaunchUrlQueryParameters();
 
     public static native byte guessControllerType(int vendorId, int productId);

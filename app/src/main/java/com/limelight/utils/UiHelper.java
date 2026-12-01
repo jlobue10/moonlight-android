@@ -281,6 +281,18 @@ public class UiHelper {
         );
     }
 
+    public static void displaySleepConfirmationDialog(Activity parent, ComputerDetails computer, final Runnable onYes, final Runnable onNo) {
+        displayConfirmationDialog(
+                parent,
+                computer.name,
+                parent.getResources().getString(R.string.pcview_sleep_confirmation),
+                parent.getResources().getString(R.string.yes),
+                parent.getResources().getString(R.string.no),
+                onYes,
+                onNo
+        );
+    }
+
     public static void displayDeletePcConfirmationDialog(Activity parent, ComputerDetails computer, final Runnable onYes, final Runnable onNo) {
         displayConfirmationDialog(
                 parent,

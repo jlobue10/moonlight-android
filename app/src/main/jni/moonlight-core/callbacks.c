@@ -57,6 +57,63 @@ static jintArray PyroWavePacketBuffer;
 static jint* PyroWavePacketStaging;
 static int PyroWavePacketStagingCount;
 
+// Host capture timing (optional, negotiated by the core with hosts that offer
+// x-ss-video.captureTiming): time from the host capturing a frame to its first
+// packet arriving here, in the client's clock, averaged between overlay reads.
+static pthread_mutex_t CaptureLatencyLock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t CaptureLatencySumUs;
+static uint64_t CaptureLatencyUncertaintyUs;
+static uint32_t CaptureLatencyCount;
+
+static void noteCaptureTiming(PDECODE_UNIT decodeUnit) {
+    LI_CAPTURE_CLOCK_ESTIMATE estimate;
+
+    if (decodeUnit->captureStartHostUs == 0 ||
+            !LiGetCaptureClockEstimate(decodeUnit->captureStartHostUs, &estimate)) {
+        return;
+    }
+
+    // Client time = host time + offset. A frame that appears to arrive before it was
+    // captured by more than the clock's own uncertainty is a bad mapping, not a sample.
+    int64_t latencyUs = (int64_t)decodeUnit->receiveTimeUs -
+                        ((int64_t)decodeUnit->captureStartHostUs + estimate.offsetUs);
+    if (latencyUs < -(int64_t)estimate.uncertaintyUs || latencyUs > 10000000) {
+        return;
+    }
+    if (latencyUs < 0) {
+        latencyUs = 0;
+    }
+
+    pthread_mutex_lock(&CaptureLatencyLock);
+    CaptureLatencySumUs += (uint64_t)latencyUs;
+    CaptureLatencyCount++;
+    if (estimate.uncertaintyUs > CaptureLatencyUncertaintyUs) {
+        CaptureLatencyUncertaintyUs = estimate.uncertaintyUs;
+    }
+    pthread_mutex_unlock(&CaptureLatencyLock);
+}
+
+// Average capture-to-receive latency (top 32 bits) and the worst clock uncertainty
+// (bottom 32 bits) since the last call, both in microseconds; -1 without samples.
+JNIEXPORT jlong JNICALL
+Java_com_limelight_nvstream_jni_MoonBridge_takeHostCaptureLatency(JNIEnv *env, jclass clazz) {
+    jlong result = -1;
+
+    pthread_mutex_lock(&CaptureLatencyLock);
+    if (CaptureLatencyCount != 0) {
+        uint64_t averageUs = CaptureLatencySumUs / CaptureLatencyCount;
+        uint64_t uncertaintyUs = CaptureLatencyUncertaintyUs;
+        if (averageUs > INT32_MAX) averageUs = INT32_MAX;
+        if (uncertaintyUs > UINT32_MAX) uncertaintyUs = UINT32_MAX;
+        result = (jlong)((averageUs << 32U) | uncertaintyUs);
+    }
+    CaptureLatencySumUs = 0;
+    CaptureLatencyUncertaintyUs = 0;
+    CaptureLatencyCount = 0;
+    pthread_mutex_unlock(&CaptureLatencyLock);
+    return result;
+}
+
 void DetachThread(void* context) {
     (*JVM)->DetachCurrentThread(JVM);
 }
@@ -284,6 +341,8 @@ static int BridgeDrSubmitPyroWaveFrame(JNIEnv* env, PDECODE_UNIT decodeUnit) {
 int BridgeDrSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
     JNIEnv* env = GetThreadEnv();
     int ret;
+
+    noteCaptureTiming(decodeUnit);
 
     // Increase the size of our frame data buffer if our frame won't fit
     if ((*env)->GetArrayLength(env, DecodedFrameBuffer) < decodeUnit->fullLength) {

@@ -79,6 +79,7 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
     private final static int CREATE_SHORTCUT_ID = 6;
     private final static int EXPORT_LAUNCHER_FILE_ID = 7;
     private final static int HIDE_APP_ID = 8;
+    private final static int STREAM_PROFILE_ID = 9;
     private final static int START_WITH_VDISPLAY = 20;
     private final static int START_WITH_QUIT_VDISPLAY = 21;
 
@@ -493,6 +494,10 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
             hideAppItem.setChecked(selectedApp.isHidden);
         }
 
+        if (!ProfilesManager.getInstance().getProfiles().isEmpty()) {
+            menu.add(Menu.NONE, STREAM_PROFILE_ID, 3, getResources().getString(R.string.applist_menu_stream_profile));
+        }
+
         menu.add(Menu.NONE, VIEW_DETAILS_ID, 4, getResources().getString(R.string.applist_menu_details));
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -602,6 +607,32 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
                     hiddenAppIds.add(app.app.getAppId());
                 }
                 updateHiddenApps(false);
+                return true;
+            }
+
+            case STREAM_PROFILE_ID: {
+                final ProfilesManager profilesManager = ProfilesManager.getInstance();
+                final List<com.limelight.profiles.SettingsProfile> profiles = profilesManager.getProfiles();
+                final String bindingKey = ProfilesManager.appBindingKey(uuidString, app.app.getAppUUID(), app.app.getAppId());
+                java.util.UUID bound = profilesManager.getAppProfileId(this, bindingKey);
+                CharSequence[] names = new CharSequence[profiles.size() + 1];
+                names[0] = getResources().getString(R.string.applist_stream_profile_default);
+                int checked = 0;
+                for (int i = 0; i < profiles.size(); i++) {
+                    names[i + 1] = profiles.get(i).getName();
+                    if (profiles.get(i).getUuid().equals(bound)) {
+                        checked = i + 1;
+                    }
+                }
+                new android.app.AlertDialog.Builder(this)
+                        .setTitle(app.app.getAppName())
+                        .setSingleChoiceItems(names, checked, (dialog, which) -> {
+                            profilesManager.setAppProfileId(AppView.this, bindingKey,
+                                    which == 0 ? null : profiles.get(which - 1).getUuid());
+                            dialog.dismiss();
+                        })
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show();
                 return true;
             }
 
