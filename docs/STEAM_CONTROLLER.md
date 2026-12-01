@@ -347,6 +347,61 @@ pulse on-time x2.0, master gain setting 76=+6 dB`) and the 10 s summary counts t
 reports (`boosted x52`). Suggested order on the headset: master gain +12 alone (if it works,
 done); otherwise boost +6 with pulse 2x, then adjust each to taste.
 
+### Bluetooth pad re-timing (after 20.6.0, not yet confirmed on hardware)
+
+Two reports describe the same thing: a pad used as a mouse over Bluetooth feels accelerated
+(20.5.3, sensitivity at its minimum, acceleration off), and with Steam's trackball mode on the
+pointer "shoots across the screen" when the finger lifts, while the same controller behaves on
+Steam Link and on the PC itself (issue #170). No client setting sends the pads twice or scales
+them: the in-app driver is the only path the pads take (`gamepadTouchpadAsMouse` and mouse
+emulation act on Android input devices and on sticks), each changed sample is sent once, and the
+scale chain is 1:1 (fork.125 section below).
+
+What does differ over Bluetooth is the cadence, and what the host makes of it:
+
+- The wired controller reports every 4 ms. Over Bluetooth LE one state arrives per connection
+  interval, 11 to 15 ms on Android (a PC's own Bluetooth link gets 7.5 ms).
+- The host's virtual controller is the wired one. Its driver (libvirtualgamepad `driver.cpp`)
+  submits a report as soon as a pad MOVE arrives and otherwise repeats the last state 4 ms
+  after the previous report. Steam therefore reads the pad standing still for three reports and
+  then jumping by a whole interval's travel in a report that follows the last repeat by about
+  3 ms.
+- Everything Steam derives from the change per report is then computed from steps several times
+  larger than the same swipe gives on a cable: the speed a trackball keeps on release, Steam's own
+  pad acceleration, and the size of each mouse move that Windows' pointer ballistics act on.
+  The distance of a plain drag is not affected, which matches "turn trackball mode off and it is
+  normal".
+
+*Even out Bluetooth trackpad motion* (`checkbox_steam_controller_pad_smoothing`, on by default,
+Bluetooth only) re-times the pads on the client. `SteamPadSmoother` plays the change between two
+samples back over the following interval in equal steps at most 3.5 ms apart (15 ms: five steps
+of 3 ms; 11.25 ms: four; 7.5 ms: three), so every report the host builds carries a new position
+and its 4 ms repeat does not fire in between. The DOWN goes out at once, the UP follows the last
+step at the same pace, a sample that arrives early keeps the pace, a late one starts at once, and
+a backlog of more than one interval is skipped rather than played. A link that already delivers
+every 6 ms or faster is passed through. The interval is measured from the state reports' arrival.
+
+Cost: pad positions reach the host just under one Bluetooth interval later (about 12 ms at 15 ms).
+Buttons, sticks, triggers and motion are not delayed. The USB cable and the puck are not touched.
+
+What this does not fix: network jitter can still bunch two steps together before the host sees
+them. The complete remedy is the host driver building its reports on a fixed 4 ms tick with the
+pad interpolated there; this setting is what a client can do against the hosts that exist.
+
+How to check on hardware, with the right pad as a mouse and trackball mode on:
+
+1. Setting on (default): swipe and lift. The pointer should coast as it does with the controller
+   connected to the PC. The 10 s pad line now ends with `pad re-timing on: link interval 15.0 ms,
+   5 steps per sample, moves forwarded to the host left 0 right 412`.
+2. Setting off, same swipes: the earlier behaviour, for comparison.
+3. If on and off feel the same, the cadence is not the cause; send the stream log with the pad
+   lines either way.
+
+Harness: `tools/regression/test_steam_pad_smoothing.py` (43 checks): the plan in virtual time
+(step count and pace per interval, early and late samples, backlog, release, re-touch, late
+worker, two pads) and the production input class with its worker (order, one DOWN and one UP,
+link loss in mid-segment, the announcement path, the log line).
+
 ### 20.5.4: pad and pointer-source diagnostics for the "right pad too fast" report
 
 The right pad still felt too fast on a 20.5.3 stream with the host's trackpad sensitivity at its

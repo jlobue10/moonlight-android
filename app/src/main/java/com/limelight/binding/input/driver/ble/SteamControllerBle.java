@@ -511,9 +511,10 @@ public class SteamControllerBle extends SteamControllerInput {
     public SteamControllerBle(int deviceId, UsbDriverListener listener, Context context,
                               BluetoothDevice device, boolean motionEnabled, boolean splitPads, int gripsMode,
                               int rumbleHoldMs, int rumbleMethod, int hapticBoostDb, int pulseScalePercent,
-                              int masterGainDb, boolean hapticSelfTest, boolean stickRim) {
+                              int masterGainDb, boolean hapticSelfTest, boolean stickRim,
+                              boolean padSmoothing) {
         super(deviceId, listener, PRODUCT_ID_IBEX_BLE, context, device.getAddress(), "BLE",
-                motionEnabled, splitPads, gripsMode, stickRim);
+                motionEnabled, splitPads, gripsMode, stickRim, padSmoothing);
         this.context = context.getApplicationContext();
         this.device = device;
         this.rumbleHoldMs = Math.max(0, rumbleHoldMs);

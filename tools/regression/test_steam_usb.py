@@ -221,6 +221,7 @@ with tempfile.TemporaryDirectory() as temp:
         'com/limelight/binding/input/driver/AbstractController.java',
         'com/limelight/binding/input/driver/UsbDriverListener.java',
         'com/limelight/binding/input/driver/SteamControllerInput.java',
+        'com/limelight/binding/input/driver/SteamPadSmoother.java',
         'com/limelight/binding/input/driver/SteamControllerUsb.java',
         'com/limelight/nvstream/input/ControllerPacket.java',
         'com/limelight/nvstream/input/SteamControllerAttributes.java')]

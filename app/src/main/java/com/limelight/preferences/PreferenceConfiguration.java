@@ -76,6 +76,7 @@ public class PreferenceConfiguration {
     private static final String STEAM_CONTROLLER_HAPTIC_MASTER_GAIN_PREF_STRING = "steam_controller_haptic_master_gain";
     private static final String STEAM_CONTROLLER_HAPTIC_SELF_TEST_PREF_STRING = "checkbox_steam_controller_haptic_self_test";
     private static final String STEAM_CONTROLLER_STICK_RIM_PREF_STRING = "checkbox_steam_controller_stick_stretch";
+    private static final String STEAM_CONTROLLER_PAD_SMOOTHING_PREF_STRING = "checkbox_steam_controller_pad_smoothing";
     private static final String VIDEO_FORMAT_PREF_STRING = "video_format";
     private static final String ONSCREEN_CONTROLLER_PREF_STRING = "checkbox_show_onscreen_controls";
     private static final String CHECKBOX_HIDE_OSC_WHEN_HAS_GAMEPAD = "checkbox_hide_osc_when_has_gamepad";
@@ -289,6 +290,7 @@ public class PreferenceConfiguration {
     public String steamControllerHapticMasterGain; // dB written as the firmware's haptic master gain, "off" = not written
     public boolean steamControllerHapticSelfTest;  // play clicks, ticks and pulses on each pad after connect (diagnostic)
     public boolean steamControllerStickRim;  // rescale the BLE sticks so a full push reaches the rim
+    public boolean steamControllerPadSmoothing;  // re-time the BLE trackpad samples to the wired cadence
     public String depthModel;              // DepthModel.prefValue
     public boolean depthGuidedUpsampling;
     public boolean xrStereo;               // Android XR: stereo SurfaceEntity for the SBS frame
@@ -997,6 +999,7 @@ private static int getFramePacingValue(Context context) {
         config.steamControllerHapticMasterGain = prefs.getString(STEAM_CONTROLLER_HAPTIC_MASTER_GAIN_PREF_STRING, "off");
         config.steamControllerHapticSelfTest = prefs.getBoolean(STEAM_CONTROLLER_HAPTIC_SELF_TEST_PREF_STRING, false);
         config.steamControllerStickRim = prefs.getBoolean(STEAM_CONTROLLER_STICK_RIM_PREF_STRING, false);
+        config.steamControllerPadSmoothing = prefs.getBoolean(STEAM_CONTROLLER_PAD_SMOOTHING_PREF_STRING, true);
         config.fullScreen = prefs.getBoolean(FULL_SCREEN_PREF_STRING, DEFAULT_FULL_SCREEN);
 
         String renderMode = prefs.getString("render_mode_list", "0");
