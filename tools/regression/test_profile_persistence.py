@@ -34,16 +34,48 @@ def read(path):
 files = {
     'android/content/Context.java': '''package android.content;
 import java.io.File;
+import java.util.*;
 public class Context {
+ public static final int MODE_PRIVATE=0;
  private final File dir;
+ private final Map<String,MemoryPreferences> preferences=new HashMap<>();
  public Context(File dir) { this.dir=dir; }
  public Context getApplicationContext() { return this; }
  public File getFilesDir() { return dir; }
+ public SharedPreferences getSharedPreferences(String name,int mode) {
+  return preferences.computeIfAbsent(name,k->new MemoryPreferences());
+ }
+}''',
+    # Named preferences kept in memory; an edit only lands on apply(), as on Android.
+    'android/content/MemoryPreferences.java': '''package android.content;
+import java.util.*;
+public class MemoryPreferences implements SharedPreferences {
+ private final Map<String,String> values=new HashMap<>();
+ public Map<String,?> getAll() { return new HashMap<>(values); }
+ public String getString(String k,String d) { return values.containsKey(k)?values.get(k):d; }
+ public int getInt(String k,int d) { return d; }
+ public long getLong(String k,long d) { return d; }
+ public float getFloat(String k,float d) { return d; }
+ public boolean getBoolean(String k,boolean d) { return d; }
+ public Set<String> getStringSet(String k,Set<String> d) { return d; }
+ public boolean contains(String k) { return values.containsKey(k); }
+ public void registerOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener l) {}
+ public void unregisterOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener l) {}
+ public Editor edit() {
+  return new Editor() {
+   private final Map<String,String> puts=new HashMap<>();
+   private final Set<String> removals=new HashSet<>();
+   public Editor putString(String k,String v) { removals.remove(k); puts.put(k,v); return this; }
+   public Editor remove(String k) { puts.remove(k); removals.add(k); return this; }
+   public void apply() { values.keySet().removeAll(removals); values.putAll(puts); }
+  };
+ }
 }''',
     'android/content/SharedPreferences.java': '''package android.content;
 import java.util.*;
 public interface SharedPreferences {
- interface Editor {} interface OnSharedPreferenceChangeListener {}
+ interface Editor { Editor putString(String k,String v); Editor remove(String k); void apply(); }
+ interface OnSharedPreferenceChangeListener {}
  Map<String,?> getAll(); String getString(String k,String d); int getInt(String k,int d);
  long getLong(String k,long d); float getFloat(String k,float d); boolean getBoolean(String k,boolean d);
  Set<String> getStringSet(String k,Set<String> d); boolean contains(String k); Editor edit();
@@ -96,6 +128,26 @@ public class ProfilePersistenceRegression {
    manager=fresh(context);
    check(manager.getProfiles().size()==1 && manager.getActive()!=null && manager.getActive().getName().equals("Saved ü"),
          "UTF-8 profile and active selection survive a fresh load");
+   // Per-app bindings live in their own preferences file, outside profiles.json.
+   String key=ProfilesManager.appBindingKey("host","app",7);
+   check("host:app".equals(key) && "host:7".equals(ProfilesManager.appBindingKey("host","",7))
+         && "host:7".equals(ProfilesManager.appBindingKey("host",null,7)) && ProfilesManager.appBindingKey("",null,7)==null
+         && ProfilesManager.appBindingKey(null,"app",7)==null,
+         "a binding key prefers the app UUID, falls back to the app id and needs a host");
+   check(manager.getAppProfileId(context,key)==null,"an unbound app resolves to no profile");
+   manager.setAppProfileId(context,key,id);
+   check(id.equals(manager.getAppProfileId(context,key)) && manager.getAppProfileId(context,"host:other")==null,
+         "a binding is stored for its own app only");
+   check(id.equals(fresh(context).getAppProfileId(context,key)),"a binding survives a fresh load of the profiles");
+   check(Arrays.equals(original,Files.readAllBytes(file)),"binding an app leaves profiles.json untouched");
+   manager=fresh(context);
+   manager.setAppProfileId(context,key,null);
+   check(manager.getAppProfileId(context,key)==null,"clearing a binding removes it");
+   manager.setAppProfileId(context,key,UUID.randomUUID());
+   check(manager.getAppProfileId(context,key)==null,"a binding to a profile that no longer exists resolves to nothing");
+   manager.setAppProfileId(context,key,null);
+   manager.setAppProfileId(context,null,id);
+   check(manager.getAppProfileId(context,null)==null,"a missing binding key is ignored");
    manager.getActive().getOptions().put("bad",Double.NaN);
    check(!manager.save(context),"Gson serialization failure is reported");
    check(Arrays.equals(original,Files.readAllBytes(file)),"serialization failure preserves every saved profile");
