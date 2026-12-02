@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Steam Controller pad re-timing: the planner in virtual time, then the real input class.
+"""Steam Controller pad pacing: the planner in virtual time, then the real input class.
 
-The planner (SteamPadSmoother) is pure, so its plan is checked exactly against a simulated
-clock. The second half runs the production SteamControllerInput with its worker thread against
-boundary fakes and real time; those checks only count and order events, they do not measure
-the pace. No device, SDK or Bluetooth link is used (JDK 17+).
+The planner (SteamPadSmoother) is pure, so it is driven on a simulated clock and its packets
+are fed to a model of the host's virtual controller (a report per packet at arrival, a repeat
+4.3 ms after the last report). The checks read what Steam would read: each report's pad travel
+over the time since the previous report. The second half runs the production
+SteamControllerInput with its worker thread against boundary fakes and real time; those checks
+only count and order events, they do not measure the pace. No device, SDK or Bluetooth link is
+used (JDK 17+).
 """
 import pathlib
 import re
@@ -30,150 +33,278 @@ STUBS = {
 TEST = r'''package com.limelight.binding.input.driver;
 import java.util.*;
 import android.content.Context;
+import com.limelight.nvstream.input.ControllerPacket;
 import com.limelight.nvstream.jni.MoonBridge;
 public class PadSmoothingRegression {
  static int checks,failed;
  static void check(boolean ok,String name){checks++;System.out.println((ok?"PASS ":"FAIL ")+name);if(!ok)failed++;}
- static final long MS=1_000_000L;
- static boolean near(float a,float b){return Math.abs(a-b)<1e-5f;}
+ static final long MS=1_000_000L,US=1_000L,SLOT=SteamPadSmoother.SLOT_NS,LATE=SteamPadSmoother.LATE_NS;
+ static boolean near(double a,double b,double tolerance){return Math.abs(a-b)<=tolerance;}
+ static SteamPadSmoother.Event ev(int pad,byte type,float x){return new SteamPadSmoother.Event(pad,type,x,0.5f,0.5f,false);}
 
- // ----- the planner, in virtual time -----
- static final class Out { final long at; final SteamPadSmoother.Event e; Out(long at,SteamPadSmoother.Event e){this.at=at;this.e=e;} }
- /** Plays the worker: takes what is due every 0.25 ms of virtual time up to untilNs. */
- static long drain(SteamPadSmoother s,long fromNs,long untilNs,List<Out> out){
-  long t=fromNs;
-  for(;t<=untilNs;t+=MS/4){for(SteamPadSmoother.Event e:s.take(t))out.add(new Out(t,e));}
-  return t;
+ // ----- the host, as its virtual controller presents the packets to Steam -----
+ /**
+  * A report per packet at its arrival, and a repeat of the state 4.3 ms after the last report
+  * (the driver's 4 ms timer plus its latency). The speed is what a reader of the reports gets:
+  * a pad's change between two reports over the time between them, in pad widths per second.
+  */
+ static final class Host {
+  static final long REPEAT=4300*US;
+  long last=-1;final boolean[] down=new boolean[2];final float[] x=new float[2];
+  final List<Double> speeds=new ArrayList<>();
+  double peak,slowest=Double.MAX_VALUE,path;int repeats,repeatsWhileDown,inputs;
+  void idle(long until){while(last>=0&&until-last>REPEAT){last+=REPEAT;repeats++;if(down[0]||down[1])repeatsWhileDown++;}}
+  void packet(long at,SteamPadSmoother.Event e){
+   idle(at);
+   if(e.type==SteamPadSmoother.MOVE&&down[e.pad]&&e.x!=x[e.pad]){
+    double travel=Math.abs(e.x-x[e.pad]),speed=travel/((at-last)/1e9);
+    speeds.add(speed);peak=Math.max(peak,speed);slowest=Math.min(slowest,speed);path+=travel;
+   }
+   if(e.type!=SteamPadSmoother.UP)x[e.pad]=e.x;
+   down[e.pad]=e.type!=SteamPadSmoother.UP;
+   last=at;
+  }
+  void input(long at){idle(at);last=at;inputs++;}
  }
- static List<Out> moves(List<Out> all,int pad){List<Out> m=new ArrayList<>();for(Out o:all)if(o.e.type==SteamPadSmoother.MOVE&&o.e.pad==pad)m.add(o);return m;}
+
+ // ----- the planner with its worker, in virtual time -----
+ static final class Out { final long at; final SteamPadSmoother.Event e; Out(long at,SteamPadSmoother.Event e){this.at=at;this.e=e;} }
+ static final class Sim {
+  final SteamPadSmoother s=new SteamPadSmoother();final Host host=new Host();final List<Out> out=new ArrayList<>();
+  long t,interval=15*MS,pending=-1;boolean stuck,inputQueued;
+  /** How late the worker wakes for a slot. */
+  java.util.function.LongSupplier late=()->0L;
+  void poll(){
+   SteamPadSmoother.Event e=s.poll(t);
+   if(e!=null){out.add(new Out(t,e));host.packet(t,e);}
+   // The owner's rule for buttons and sticks: right behind a pad packet, or at once when none flow.
+   if(inputQueued&&(e!=null||!s.holdsInput(t))){host.input(t+20*US);inputQueued=false;}
+  }
+  /** Runs the worker up to a time. A wake that would come later stays under way (pending). */
+  void run(long until){
+   for(int guard=0;;guard++){
+    long wake=pending;
+    if(wake<0){long next=s.nextPollNs(t);if(next==Long.MAX_VALUE)break;wake=Math.max(next,t)+late.getAsLong();}
+    if(wake>until){pending=wake;break;}
+    pending=-1;
+    if(guard>1_000_000){stuck=true;break;}
+    t=wake;poll();
+   }
+   t=Math.max(t,until);
+  }
+  /** A sample wakes an idle worker at once; one that is on its way to a slot arrives when it arrives. */
+  void sample(long at,int pad,boolean touched,float x){run(at);s.sample(pad,at,interval,touched,x,0.5f,0.5f);if(pending<0)poll();}
+  void input(long at){run(at);if(s.holdsInput(at))inputQueued=true;else host.input(at);}
+  List<Out> of(int pad,byte type){List<Out> m=new ArrayList<>();for(Out o:out)if(o.e.type==type&&o.e.pad==pad)m.add(o);return m;}
+  List<Out> steps(int pad){List<Out> m=new ArrayList<>();for(Out o:out)if(o.e.type==SteamPadSmoother.MOVE&&o.e.pad==pad&&!o.e.repeat)m.add(o);return m;}
+  int repeats(){int n=0;for(Out o:out)if(o.e.repeat)n++;return n;}
+  /** Smallest and largest time between two packets from the index of the first DOWN to the last UP. */
+  long[] spacing(){long min=Long.MAX_VALUE,max=0;for(int i=1;i<out.size();i++){long d=out.get(i).at-out.get(i-1).at;min=Math.min(min,d);max=Math.max(max,d);}return new long[]{min,max};}
+ }
 
  static void planner(){
-  check(SteamPadSmoother.stepsFor(4*MS)==1&&SteamPadSmoother.stepsFor(6*MS)==1&&SteamPadSmoother.stepsFor(0)==1,
-        "a link at the wired cadence (or not measured yet) is passed through, one event per sample");
-  check(SteamPadSmoother.stepsFor(7500000)==3&&SteamPadSmoother.stepsFor(11250000)==4&&SteamPadSmoother.stepsFor(15*MS)==5,
-        "Bluetooth intervals of 7.5, 11.25 and 15 ms are divided into 3, 4 and 5 steps");
-  check(SteamPadSmoother.stepsFor(500*MS)==12,"a stall is capped at 12 steps");
-  for(long interval:new long[]{7500000,11250000,15*MS,20*MS,40*MS,500*MS}){
-   long span=Math.min(interval,SteamPadSmoother.MAX_INTERVAL_NS);
-   if(span/SteamPadSmoother.stepsFor(interval)>SteamPadSmoother.MAX_STEP_NS){check(false,"step gap above the limit at "+interval);return;}
-  }
-  check(true,"no planned gap between steps exceeds 3.5 ms, below the host driver's 4 ms repeat timer");
+  final byte DOWN=SteamPadSmoother.DOWN,MOVE=SteamPadSmoother.MOVE,UP=SteamPadSmoother.UP;
+  final double V=0.05/0.015;   // the test swipe: 5 % of the pad per 15 ms sample, in pad widths per second
 
-  // A steady swipe at a 15 ms link: down, three samples 5 % of the pad apart, lift.
-  SteamPadSmoother s=new SteamPadSmoother();List<Out> out=new ArrayList<>();
-  s.sample(1,0,15*MS,true,0.10f,0.5f,0.5f);
-  long t=drain(s,0,14*MS,out);
-  check(out.size()==1&&out.get(0).e.type==SteamPadSmoother.DOWN&&out.get(0).at==0&&near(out.get(0).e.x,0.10f)&&out.get(0).e.pad==1,
+  check(SteamPadSmoother.playbackNs(15*MS,0)==15*MS&&SteamPadSmoother.playbackNs(7500000,0)==7500000&&SteamPadSmoother.playbackNs(2*SLOT,0)==2*SLOT,
+        "a sample's change is played back over the link's interval");
+  check(SteamPadSmoother.playbackNs(0,0)==15*MS&&SteamPadSmoother.playbackNs(500*MS,0)==40*MS&&SteamPadSmoother.playbackNs(2*SLOT-1,0)==0,
+        "an unmeasured interval counts as 15 ms, a stall is capped at 40 ms, and under two slots there is nothing to divide");
+  boolean shrinks=SteamPadSmoother.playbackNs(15*MS,15*MS/4)==15*MS&&SteamPadSmoother.playbackNs(15*MS,15*MS)==12187500&&SteamPadSmoother.playbackNs(15*MS,31*MS)==3750000;
+  long before=Long.MAX_VALUE;for(long ahead=0;ahead<=60*MS;ahead+=MS/2){long d=SteamPadSmoother.playbackNs(15*MS,ahead);shrinks&=d<=before&&d>=15*MS/4;before=d;}
+  check(shrinks,"a path that already reaches too far ahead is played faster, by degrees and never below a quarter of the interval");
+
+  // The fault this class exists for, on the host model alone.
+  Host raw=new Host();
+  raw.packet(0,ev(1,DOWN,0.10f));raw.packet(15*MS,ev(1,MOVE,0.15f));raw.packet(30*MS,ev(1,MOVE,0.20f));
+  check(raw.peak>5*V&&raw.repeatsWhileDown==6,"host model: a 15 ms sample forwarded as it arrives lands behind the host's repeat and reads "+String.format(Locale.ROOT,"%.1f",raw.peak/V)+" times the finger's speed");
+  raw=new Host();
+  raw.packet(0,ev(1,DOWN,0.10f));raw.packet(3*MS,ev(1,MOVE,0.11f));raw.packet(6*MS,ev(1,MOVE,0.12f));raw.packet(10*MS+MS/2,ev(1,MOVE,0.13f));
+  check(raw.peak>5*V,"host model: a step sent 3 ms after the last that arrives 1.5 ms late loses the race with that repeat ("+String.format(Locale.ROOT,"%.1f",raw.peak/V)+" times)");
+
+  // A steady swipe at a 15 ms link, the worker on time: down, three samples 5 % of the pad apart, lift.
+  Sim a=new Sim();
+  a.sample(0,1,true,0.10f);a.sample(15*MS,1,true,0.15f);a.sample(30*MS,1,true,0.20f);a.sample(45*MS,1,true,0.25f);a.sample(60*MS,1,false,0);
+  a.run(200*MS);a.host.idle(200*MS);
+  check(!a.stuck&&a.out.get(0).at==0&&a.out.get(0).e.type==DOWN&&a.out.get(0).e.x==0.10f&&a.out.get(0).e.pad==1,
         "the touch goes down at once, at the sampled position");
-  s.sample(1,15*MS,15*MS,true,0.15f,0.5f,0.5f);t=drain(s,t,29*MS+3*MS/4,out);
-  s.sample(1,30*MS,15*MS,true,0.20f,0.5f,0.5f);t=drain(s,t,44*MS+3*MS/4,out);
-  s.sample(1,45*MS,15*MS,true,0.25f,0.5f,0.5f);t=drain(s,t,59*MS+3*MS/4,out);
-  s.sample(1,60*MS,15*MS,false,0,0,0);t=drain(s,t,80*MS,out);
-  List<Out> m=moves(out,1);
-  check(m.size()==15,"three samples become fifteen moves ("+m.size()+")");
-  boolean even=m.size()==15,paced=m.size()==15;float prev=0.10f;
-  for(int i=0;i<m.size();i++){
-   even&=near(m.get(i).e.x-prev,0.01f);prev=m.get(i).e.x;
-   paced&=m.get(i).at==15*MS+i*3*MS;
-  }
-  check(even,"every move carries one fifth of a sample's travel (1 % of the pad instead of 5 %)");
-  check(paced,"the moves are 3 ms apart, also across the sample boundaries");
-  check(m.size()==15&&m.get(4).e.x==0.15f&&m.get(9).e.x==0.20f&&m.get(14).e.x==0.25f,
-        "each segment ends exactly on its sample");
-  Out last=out.get(out.size()-1);
-  check(last.e.type==SteamPadSmoother.UP&&last.at==60*MS&&m.size()==15&&last.at-m.get(14).at==3*MS,
-        "the release follows the last move at the same pace");
-  check(!s.hasPending()&&s.nextDueNs()==Long.MAX_VALUE&&s.clear()==0,"nothing is left waiting and the host holds no touch");
+  List<Out> m=a.steps(1);
+  check(m.size()>=16&&m.size()<=20,"three samples become about six steps each ("+m.size()+")");
+  double slowest=Double.MAX_VALUE;for(int i=1;i<a.host.speeds.size();i++)slowest=Math.min(slowest,a.host.speeds.get(i));
+  check(near(a.host.peak,V,V*0.01)&&near(slowest,V,V*0.01)&&a.host.speeds.get(0)<=V*1.01,
+        "every report that moves the pad reads the finger's speed (slowest "+String.format(Locale.ROOT,"%.3f",slowest/V)+", fastest "+String.format(Locale.ROOT,"%.3f",a.host.peak/V)+" of it; the first step after the rest is a short one, "+String.format(Locale.ROOT,"%.2f",a.host.speeds.get(0)/V)+")");
+  check(a.host.repeatsWhileDown==0,"the host never repeats the state on its own while the pad is touched");
+  long[] gaps=a.spacing();
+  check(gaps[0]>=SLOT/2&&gaps[1]<=LATE,"packets are between half a slot and 3.3 ms apart for the whole touch ("+gaps[0]/1e6+" to "+gaps[1]/1e6+" ms)");
+  Out lastStep=m.get(m.size()-1),end=a.out.get(a.out.size()-1);
+  check(lastStep.e.x==0.25f&&lastStep.at==60*MS&&near(a.host.path,0.15,1e-6),"the path ends exactly on the last sample, when its interval is over, and no travel is lost");
+  check(end.e.type==UP&&end.at==60*MS+SLOT&&a.of(1,UP).size()==1&&a.of(1,DOWN).size()==1,"the release follows the last step one slot later");
+  check(a.s.nextPollNs(200*MS)==Long.MAX_VALUE&&!a.s.holdsInput(200*MS)&&a.s.clear()==0,"nothing is left waiting and the host holds no touch");
+  int restRepeats=0;for(Out o:a.out)if(o.e.repeat&&o.at<=15*MS)restRepeats++;
+  check(restRepeats==4&&a.out.get(1).e.repeat&&a.out.get(1).at==LATE&&a.out.get(2).at==2*LATE,"a touched pad at rest is repeated every 3.3 ms, ahead of the host's own repeat ("+restRepeats+" before the first movement)");
 
-  // A sample that arrives early keeps the pace; a late one starts at once.
-  s=new SteamPadSmoother();out=new ArrayList<>();
-  s.sample(0,0,15*MS,true,0.1f,0.5f,0.5f);t=drain(s,0,14*MS,out);
-  s.sample(0,15*MS,15*MS,true,0.2f,0.5f,0.5f);t=drain(s,t,27*MS+3*MS/4,out);
-  s.sample(0,28*MS,15*MS,true,0.3f,0.5f,0.5f);t=drain(s,t,45*MS,out);   // 2 ms early
-  m=moves(out,0);
-  check(m.size()==10&&m.get(4).at==27*MS&&m.get(5).at==30*MS,"an early sample's first step still comes one step after the previous one");
-  s.sample(0,70*MS,15*MS,true,0.4f,0.5f,0.5f);t=drain(s,t,90*MS,out);   // late
-  m=moves(out,0);
-  check(m.size()==15&&m.get(10).at==70*MS,"a late sample starts at once");
+  // The worker wakes up to 0.9 ms late, the samples arrive up to 1 ms early or late, the speed varies.
+  Sim j=new Sim();final Random rnd=new Random(20261201);
+  j.late=()->rnd.nextInt(900)*US;
+  float x=0.1f;double fastest=0,total=0;long at=0;
+  j.sample(0,1,true,x);
+  for(int i=1;i<=60;i++){
+   float step=0.01f+0.008f*(float)Math.sin(i/5.0);
+   at=i*15*MS+(rnd.nextInt(2001)-1000)*US;x+=step;total+=step;fastest=Math.max(fastest,step/0.015);
+   j.sample(at,1,true,x);
+  }
+  j.sample(at+15*MS,1,false,0);j.run(at+300*MS);
+  m=j.steps(1);
+  check(!j.stuck&&j.host.peak<=fastest*1.26,"a late worker and uneven samples: no report reads more than 1.25 times the fastest stretch of the swipe ("+String.format(Locale.ROOT,"%.2f",j.host.peak/fastest)+")");
+  check(j.host.repeatsWhileDown==0,"and the host still never repeats on its own");
+  check(m.get(m.size()-1).e.x==x&&near(j.host.path,total,1e-4)&&j.out.get(j.out.size()-1).e.type==UP,"the swipe ends on its last sample and is followed by the release");
+
+  // The worker is held up for 12 ms in the middle of a swipe.
+  Sim h=new Sim();final int[] wakes={0};
+  h.late=()->++wakes[0]==20?12*MS:0L;
+  h.sample(0,1,true,0.10f);for(int i=1;i<=6;i++)h.sample(i*15*MS,1,true,0.10f+i*0.05f);
+  h.sample(105*MS,1,false,0);h.run(400*MS);
+  int stall=-1;for(int i=1;i<h.out.size();i++)if(h.out.get(i).at-h.out.get(i-1).at>10*MS)stall=i;
+  check(stall>0&&h.out.get(stall).e.repeat&&h.s.statResyncs==1&&!h.out.get(stall+1).e.repeat&&h.out.get(stall+1).at-h.out.get(stall).at==SLOT,
+        "after a stall the first packet moves nothing and the movement resumes one slot behind it");
+  check(h.host.repeatsWhileDown>=2&&h.host.peak<=V*1.26,"the host repeated during the stall, and what was missed is caught up at 1.25 times the pace, not in one step ("+String.format(Locale.ROOT,"%.2f",h.host.peak/V)+")");
+  m=h.steps(1);
+  check(m.get(m.size()-1).e.x==0.10f+6*0.05f&&near(h.host.path,0.30,1e-5)&&h.out.get(h.out.size()-1).e.type==UP,"and the pad still arrives on the last sample before the release");
+
+  // A device that is late for every slot: the pad must keep following.
+  Sim d=new Sim();
+  d.late=()->3500*US;
+  d.sample(0,1,true,0.10f);for(int i=1;i<=6;i++)d.sample(i*15*MS,1,true,0.10f+i*0.05f);
+  d.sample(105*MS,1,false,0);d.run(400*MS);
+  m=d.steps(1);
+  Out release=d.out.get(d.out.size()-1);
+  check(!d.stuck&&!m.isEmpty()&&m.get(m.size()-1).e.x==0.10f+6*0.05f&&release.e.type==UP&&release.at<=135*MS&&d.s.statResyncs==SteamPadSmoother.MAX_RESYNCS,
+        "a worker that is late every time gives up restoring the timing and keeps the pad following (released "+(release.at-105*MS)/1e6+" ms after the lift)");
+
+  // Rest, then move again.
+  Sim r=new Sim();
+  r.sample(0,1,true,0.10f);r.sample(15*MS,1,true,0.15f);
+  r.run(100*MS);
+  int sent=r.out.size();
+  check(r.s.nextPollNs(100*MS)==Long.MAX_VALUE&&!r.s.holdsInput(100*MS)&&r.out.get(sent-1).at<=15*MS+SteamPadSmoother.ACTIVE_HOLD_NS+LATE,
+        "40 ms after the last change of a resting pad the packets stop");
+  r.run(200*MS);
+  check(r.out.size()==sent,"and nothing is sent while it rests");
+  r.sample(200*MS,1,true,0.20f);r.sample(215*MS,1,true,0.25f);r.sample(230*MS,1,false,0);r.run(400*MS);
+  check(r.out.get(sent).at==200*MS&&r.out.get(sent).e.repeat&&r.out.get(sent).e.x==0.15f&&!r.out.get(sent+1).e.repeat&&r.out.get(sent+1).at==200*MS+SLOT,
+        "the first packet after a rest moves nothing (the host has been repeating on its own); the movement starts one slot later");
+  check(r.host.peak<=V*1.26&&r.steps(1).get(r.steps(1).size()-1).e.x==0.25f,"so the first step is not read as a flick ("+String.format(Locale.ROOT,"%.2f",r.host.peak/V)+" of the finger's speed at most)");
+
+  // A sample that arrives 4 ms late leaves the path dry for a moment.
+  Sim l=new Sim();
+  l.sample(0,1,true,0.10f);l.sample(15*MS,1,true,0.15f);l.sample(30*MS,1,true,0.20f);l.sample(49*MS,1,true,0.25f);l.sample(64*MS,1,false,0);l.run(300*MS);
+  boolean bridged=false;for(Out o:l.out)bridged|=o.e.repeat&&o.at==45*MS+LATE;
+  check(bridged&&l.host.repeatsWhileDown==0&&l.host.peak<=V*1.26&&l.steps(1).get(l.steps(1).size()-1).e.x==0.25f,
+        "a late sample is bridged with a repeat 3.3 ms after the last step; the host does not repeat and nothing reads too fast");
+
+  // The link misses a sample and delivers it together with the next one.
+  Sim u=new Sim();
+  u.sample(0,1,true,0.10f);u.sample(15*MS,1,true,0.15f);u.sample(30*MS,1,true,0.20f);
+  u.sample(60*MS,1,true,0.25f);u.sample(60*MS+MS/2,1,true,0.30f);
+  for(int i=5;i<=12;i++)u.sample(i*15*MS,1,true,0.10f+i*0.05f);
+  u.sample(195*MS,1,false,0);u.run(400*MS);
+  m=u.steps(1);
+  check(u.host.peak<=V*1.26&&u.host.repeatsWhileDown==0&&m.get(m.size()-1).e.x==0.10f+12*0.05f&&near(u.host.path,0.60,1e-5),
+        "two samples delivered together are played one after the other, the delay is taken back by degrees ("+String.format(Locale.ROOT,"%.2f",u.host.peak/V)+" times the finger's speed at most)");
+
+  // Buttons and sticks changing on every sample while the pad moves.
+  Sim b=new Sim();
+  check(!b.s.holdsInput(0),"with no pad touched buttons and sticks are not held back");
+  b.input(0);
+  b.sample(MS,1,true,0.10f);
+  for(int i=1;i<=6;i++){b.input(i*15*MS);b.sample(i*15*MS,1,true,0.10f+i*0.05f);b.input(i*15*MS+7*MS);}
+  b.sample(105*MS,1,false,0);b.run(400*MS);
+  check(b.host.inputs==13&&!b.inputQueued,"every button and stick state is forwarded");
+  check(b.host.peak<=V*1.03,"each one goes right behind a pad packet, where it does not change what the next step reads (fastest report "+String.format(Locale.ROOT,"%.3f",b.host.peak/V)+" of the finger's speed)");
+  Host ahead=new Host();
+  ahead.packet(0,ev(1,DOWN,0.10f));ahead.packet(2*MS,ev(1,MOVE,0.1067f));ahead.input(3900*US);ahead.packet(4*MS,ev(1,MOVE,0.1133f));
+  check(ahead.peak>5*V,"host model: the same state sent just ahead of a step makes that step read "+String.format(Locale.ROOT,"%.0f",ahead.peak/V)+" times too fast");
 
   // Samples arriving three times as fast as the measured interval must not pile up.
-  s=new SteamPadSmoother();out=new ArrayList<>();
-  s.sample(0,0,15*MS,true,0f,0.5f,0.5f);t=drain(s,0,4*MS+3*MS/4,out);
-  float x=0;long at=0;
-  for(int i=1;i<=40;i++){at=i*5*MS;x=i*0.01f;s.sample(0,at,15*MS,true,x,0.5f,0.5f);t=drain(s,t,at+5*MS-MS/4,out);}
-  long drainedAt=-1;
-  for(;t<=at+60*MS;t+=MS/4){for(SteamPadSmoother.Event e:s.take(t))out.add(new Out(t,e));if(!s.hasPending()&&drainedAt<0)drainedAt=t;}
-  m=moves(out,0);
-  check(drainedAt>=0&&drainedAt-at<=30*MS,"a backlog is bounded: the plan ends within two intervals of the last sample ("+(drainedAt-at)/1e6+" ms)");
-  check(!m.isEmpty()&&m.get(m.size()-1).e.x==x,"and it still ends on the last sampled position");
-  boolean forward=true;float px=-1;for(Out o:m){forward&=o.e.x>=px;px=o.e.x;}
-  check(forward,"skipping the backlog never moves the pad backwards");
+  Sim f=new Sim();
+  f.sample(0,0,true,0f);
+  x=0;at=0;
+  for(int i=1;i<=60;i++){at=i*5*MS;x=i*0.01f;f.sample(at,0,true,x);}
+  long drained=-1;
+  for(long t=at;t<=at+100*MS&&drained<0;t+=MS/2){f.run(t);List<Out> fs=f.steps(0);if(!fs.isEmpty()&&fs.get(fs.size()-1).e.x==x)drained=t;}
+  check(drained>=0&&drained-at<=38*MS,"a backlog is bounded: the path ends within two and a half intervals of the last sample ("+(drained-at)/1e6+" ms)");
+  boolean forward=true;float px=-1;for(Out o:f.out){if(o.e.type!=UP){forward&=o.e.x>=px;px=o.e.x;}}
+  check(forward&&f.host.peak<=2.0*1.7,"and it is played forwards only, at no more than 1.7 times the finger's speed ("+String.format(Locale.ROOT,"%.2f",f.host.peak/2.0)+")");
 
-  // The wired cadence: one move per sample, due on arrival, position untouched.
-  s=new SteamPadSmoother();out=new ArrayList<>();
-  s.sample(0,0,4*MS,true,0.1f,0.2f,0.3f);
-  for(int i=1;i<=5;i++)s.sample(0,i*4*MS,4*MS,true,0.1f+i*0.01f,0.2f,0.3f);
-  check(s.nextDueNs()==0,"pass-through plans nothing ahead of time");
-  List<SteamPadSmoother.Event> all=new ArrayList<>();for(int i=0;i<=5;i++)all.addAll(s.take(i*4*MS));
-  boolean exact=all.size()==6&&all.get(0).type==SteamPadSmoother.DOWN;
-  for(int i=1;i<all.size();i++)exact&=all.get(i).type==SteamPadSmoother.MOVE&&all.get(i).dueNs==i*4*MS&&all.get(i).x==0.1f+i*0.01f;
-  check(exact,"at 4 ms every sample is one move, due when it arrived");
-
-  // An unchanged sample plans nothing; a pressure change alone is stepped like a movement.
-  s=new SteamPadSmoother();s.sample(0,0,15*MS,true,0.5f,0.5f,0.2f);s.take(0);
-  s.sample(0,15*MS,15*MS,true,0.5f,0.5f,0.2f);
-  check(!s.hasPending(),"a resting finger plans nothing");
-  s.sample(0,30*MS,15*MS,true,0.5f,0.5f,0.7f);
-  all=s.take(30*MS);List<SteamPadSmoother.Event> rest=new ArrayList<>();for(long tt=30*MS+MS;tt<=45*MS;tt+=MS)rest.addAll(s.take(tt));
-  check(all.size()==1&&near(all.get(0).pressure,0.3f)&&rest.size()==4&&rest.get(3).pressure==0.7f&&all.get(0).x==0.5f,
-        "a pressure change is spread over the steps and leaves the position alone");
+  // An unchanged sample plans nothing; a pressure change alone is played back like a movement.
+  SteamPadSmoother s=new SteamPadSmoother();
+  s.sample(0,0,15*MS,true,0.5f,0.5f,0.2f);
+  SteamPadSmoother.Event e=s.poll(0);
+  check(e!=null&&e.type==DOWN&&e.pressure==0.2f,"the DOWN carries the sampled pressure");
+  s.sample(0,90*MS,15*MS,true,0.5f,0.5f,0.2f);
+  check(s.nextPollNs(90*MS)==Long.MAX_VALUE,"a resting finger plans nothing");
+  s.sample(0,100*MS,15*MS,true,0.5f,0.5f,0.7f);
+  e=s.poll(100*MS);
+  SteamPadSmoother.Event e2=s.poll(100*MS+SLOT);
+  check(e!=null&&e.repeat&&e.pressure==0.2f&&e2!=null&&!e2.repeat&&near(e2.pressure,0.2+0.5*(SLOT/1e6)/15,1e-5)&&e2.x==0.5f,
+        "a pressure change is spread over the interval and leaves the position alone");
+  SteamPadSmoother.Event lastEvent=e2;
+  for(long t=100*MS+SLOT;t<=120*MS;t+=MS/4){SteamPadSmoother.Event n=s.poll(t);if(n!=null&&!n.repeat)lastEvent=n;}
+  check(lastEvent.pressure==0.7f&&lastEvent.x==0.5f,"and ends on the sampled pressure");
 
   // Lift and touch again before the release went out: the release stays first.
-  s=new SteamPadSmoother();s.sample(0,0,15*MS,true,0.1f,0.5f,0.5f);s.take(0);
-  s.sample(0,15*MS,15*MS,true,0.2f,0.5f,0.5f);
-  s.sample(0,16*MS,15*MS,false,0,0,0);
-  s.sample(0,17*MS,15*MS,true,0.8f,0.5f,0.5f);
-  all=new ArrayList<>();for(long tt=15*MS;tt<=60*MS;tt+=MS/2)all.addAll(s.take(tt));
-  int up=-1,down=-1;for(int i=0;i<all.size();i++){if(all.get(i).type==SteamPadSmoother.UP)up=i;if(all.get(i).type==SteamPadSmoother.DOWN)down=i;}
-  check(all.size()==7&&up==5&&down==6&&all.get(down).dueNs>=all.get(up).dueNs&&all.get(down).x==0.8f,
-        "a new touch waits behind the previous touch's moves and release");
-  check(s.clear()==1,"and the host then holds the new touch");
+  Sim q=new Sim();
+  q.sample(0,0,true,0.1f);q.sample(15*MS,0,true,0.2f);q.sample(16*MS,0,false,0);q.sample(17*MS,0,true,0.8f);q.run(200*MS);
+  int up=-1,down=-1;boolean below=true;
+  for(int i=1;i<q.out.size();i++){Out o=q.out.get(i);if(o.e.type==UP)up=i;if(o.e.type==DOWN)down=i;if(up<0&&o.e.type==MOVE)below&=o.e.x<=0.2f;}
+  check(up>0&&down==up+1&&below&&q.out.get(up-1).e.x==0.2f&&q.out.get(down).e.x==0.8f&&q.of(0,UP).size()==1&&q.of(0,DOWN).size()==2&&q.out.get(down).at-q.out.get(up).at==SLOT,
+        "a new touch waits behind the previous touch's path and release");
+  check(q.s.clear()==1,"and the host then holds the new touch");
 
-  // The worker woke late: steps that came due together reach the host as one, never as a burst.
-  s=new SteamPadSmoother();s.sample(1,0,15*MS,true,0.1f,0.5f,0.5f);
-  s.sample(1,15*MS,15*MS,true,0.2f,0.5f,0.5f);
-  all=s.take(100*MS);
-  check(all.size()==2&&all.get(0).type==SteamPadSmoother.DOWN&&all.get(1).type==SteamPadSmoother.MOVE&&all.get(1).x==0.2f,
-        "a late take forwards the touch and only the newest position");
-  s.sample(1,115*MS,15*MS,true,0.3f,0.5f,0.5f);s.sample(1,130*MS,15*MS,false,0,0,0);
-  all=s.take(500*MS);
-  check(all.size()==2&&all.get(0).type==SteamPadSmoother.MOVE&&all.get(0).x==0.3f&&all.get(1).type==SteamPadSmoother.UP,
-        "a late take never drops the release");
+  // A tap that came and went before the worker ran.
+  s=new SteamPadSmoother();
+  s.sample(1,0,15*MS,true,0.3f,0.5f,0.5f);s.sample(1,15*MS,15*MS,false,0,0,0);
+  e=s.poll(100*MS);e2=s.poll(100*MS+MS);
+  SteamPadSmoother.Event e3=s.poll(100*MS+SLOT);
+  check(e!=null&&e.type==DOWN&&e.x==0.3f&&e2==null&&e3!=null&&e3.type==UP&&s.nextPollNs(100*MS+SLOT+1)==Long.MAX_VALUE,
+        "a late worker still forwards the touch and its release, one slot apart");
 
-  // clear(): what the host holds is what was taken, not what was sampled.
+  // clear(): what the host holds is what was polled, not what was sampled.
   s=new SteamPadSmoother();s.sample(0,0,15*MS,true,0.1f,0.5f,0.5f);
-  check(s.clear()==0&&!s.hasPending(),"a touch the host never saw is forgotten without an UP");
-  s.sample(0,MS,15*MS,true,0.1f,0.5f,0.5f);all=s.take(MS);
-  check(all.size()==1&&all.get(0).type==SteamPadSmoother.DOWN,"the next sample after a clear is a fresh DOWN");
-  s.sample(0,16*MS,15*MS,true,0.2f,0.5f,0.5f);s.sample(1,16*MS,15*MS,true,0.2f,0.5f,0.5f);s.take(16*MS);
-  check(s.clear()==3&&!s.hasPending()&&s.clear()==0,"clear reports both held pads once and drops their waiting steps");
+  check(s.clear()==0&&s.nextPollNs(0)==Long.MAX_VALUE,"a touch the host never saw is forgotten without an UP");
+  s.sample(0,MS,15*MS,true,0.1f,0.5f,0.5f);e=s.poll(MS);
+  check(e!=null&&e.type==DOWN,"the next sample after a clear is a fresh DOWN");
+  s.sample(1,MS,15*MS,true,0.2f,0.5f,0.5f);e=s.poll(MS+SLOT);
+  s.sample(0,16*MS,15*MS,true,0.2f,0.5f,0.5f);
+  check(e!=null&&e.type==DOWN&&e.pad==1&&s.clear()==3&&s.nextPollNs(16*MS)==Long.MAX_VALUE&&s.clear()==0,"clear reports both held pads once and drops what was planned");
 
-  // Two pads at once: each keeps its own plan, and the events come out in time order.
-  s=new SteamPadSmoother();out=new ArrayList<>();
-  s.sample(0,0,15*MS,true,0.1f,0.5f,0.5f);s.sample(1,0,15*MS,true,0.9f,0.5f,0.5f);t=drain(s,0,14*MS,out);
-  s.sample(0,15*MS,15*MS,true,0.2f,0.5f,0.5f);s.sample(1,15*MS,15*MS,true,0.8f,0.5f,0.5f);t=drain(s,t,40*MS,out);
-  boolean ordered=true;for(int i=1;i<out.size();i++)ordered&=out.get(i).at>=out.get(i-1).at;
-  check(moves(out,0).size()==5&&moves(out,1).size()==5&&ordered&&moves(out,0).get(4).e.x==0.2f&&moves(out,1).get(4).e.x==0.8f,
-        "two pads are planned independently and forwarded in time order");
+  // Two pads at once take turns.
+  Sim two=new Sim();
+  two.sample(0,0,true,0.1f);two.sample(0,1,true,0.9f);
+  for(int i=1;i<=3;i++){two.sample(i*15*MS,0,true,0.1f+i*0.05f);two.sample(i*15*MS,1,true,0.9f-i*0.05f);}
+  two.sample(60*MS,0,false,0);two.sample(60*MS,1,false,0);two.run(300*MS);
+  boolean turns=true;int both=0;
+  for(int i=1;i<two.out.size();i++){
+   Out p=two.out.get(i-1),o=two.out.get(i);
+   if(p.e.type==MOVE&&o.e.type==MOVE&&!p.e.repeat&&!o.e.repeat&&o.at<58*MS){turns&=p.e.pad!=o.e.pad;both++;}
+  }
+  gaps=two.spacing();
+  check(!two.stuck&&both>12&&turns&&gaps[0]>=SLOT/2,"two moving pads take turns, still one packet per slot");
+  List<Out> left=two.steps(0),right=two.steps(1);
+  check(left.get(left.size()-1).e.x==0.1f+3*0.05f&&right.get(right.size()-1).e.x==0.9f-3*0.05f&&two.of(0,UP).size()==1&&two.of(1,UP).size()==1&&two.s.clear()==0,
+        "each ends on its own last sample and is released");
  }
 
  // ----- the production input class with its worker, in real time -----
  static final class Touch { final byte pad,type;final int pointer;final float x; Touch(byte pad,byte type,int pointer,float x){this.pad=pad;this.type=type;this.pointer=pointer;this.x=x;} }
+ static final class State { final int buttons;final Thread thread;final boolean behindTouch; State(int buttons,Thread thread,boolean behindTouch){this.buttons=buttons;this.thread=thread;this.behindTouch=behindTouch;} }
  static final class Recorder implements UsbDriverListener {
   final List<Touch> touches=Collections.synchronizedList(new ArrayList<>());
-  public void reportControllerState(int id,int b,float lx,float ly,float rx,float ry,float lt,float rt){}
+  final List<State> states=Collections.synchronizedList(new ArrayList<>());
+  volatile Thread lastTouchThread;
+  public void reportControllerState(int id,int b,float lx,float ly,float rx,float ry,float lt,float rt){states.add(new State(b,Thread.currentThread(),lastTouchThread==Thread.currentThread()));}
   public void reportControllerMotion(int id,byte type,float x,float y,float z){}
-  public void reportControllerTouch(int id,byte pad,byte type,int pointer,float x,float y,float p){touches.add(new Touch(pad,type,pointer,x));}
+  public void reportControllerTouch(int id,byte pad,byte type,int pointer,float x,float y,float p){lastTouchThread=Thread.currentThread();touches.add(new Touch(pad,type,pointer,x));}
   public void deviceRemoved(AbstractController c){} public void deviceAdded(AbstractController c){}
   int count(byte type){int n=0;synchronized(touches){for(Touch t:touches)if(t.type==type)n++;}return n;}
  }
@@ -184,9 +315,11 @@ public class PadSmoothingRegression {
   public void rumble(short l,short h){} public void rumbleTriggers(short l,short r){}
   int seq;
   /** One 0x45 state report: the right pad at rawX (when touched), everything else at rest. */
-  void state(boolean rightTouched,int rawX){
+  void state(boolean rightTouched,int rawX){state(rightTouched,rawX,false);}
+  /** The same with the A button held or not. */
+  void state(boolean rightTouched,int rawX,boolean a){
    byte[] p=new byte[45];p[0]=(byte)seq++;
-   int buttons=rightTouched?1<<21:0;
+   int buttons=(rightTouched?1<<21:0)|(a?1:0);
    p[1]=(byte)buttons;p[2]=(byte)(buttons>>8);p[3]=(byte)(buttons>>16);p[4]=(byte)(buttons>>24);
    p[23]=(byte)rawX;p[24]=(byte)(rawX>>8);p[27]=0;p[28]=0x40;
    handleState(p);
@@ -209,12 +342,16 @@ public class PadSmoothingRegression {
   d.state(true,0);d.state(true,1000);d.state(true,1000);d.state(true,2000);d.state(false,0);
   boolean same=r.touches.size()==4&&r.touches.get(0).type==DOWN&&r.touches.get(1).type==MOVE&&r.touches.get(2).type==MOVE&&r.touches.get(3).type==UP;
   check(same&&r.touches.get(2).x==expectedX(2000,false)&&r.touches.get(0).pad==1&&r.touches.get(0).pointer==0,
-        "without re-timing every changed sample is forwarded as it arrives, on touchpad 1");
+        "without pacing every changed sample is forwarded as it arrives, on touchpad 1");
   r=new Recorder();d=new Probe(r,true);d.state(true,0);d.state(false,0);
   check(r.touches.size()==2&&r.touches.get(0).pad==0&&r.touches.get(0).pointer==1&&r.touches.get(0).x==expectedX(0,true)&&r.touches.get(1).pointer==1,
         "split pads: the right pad is finger 1 in the right half of touchpad 0, for the DOWN and the UP");
   d.state(true,0);d.linkLost();d.linkLost();
   check(r.count(UP)==2&&r.count(DOWN)==2,"link loss releases a held pad once");
+  int statesOff=r.states.size();
+  d.state(true,0,true);d.state(true,500,false);
+  boolean direct=r.states.size()==statesOff+2;synchronized(r.states){for(State st:r.states)direct&=st.thread==Thread.currentThread();}
+  check(direct,"without pacing buttons are forwarded as they arrive, on the caller's thread");
 
   // On, at a link that reports every 15 ms: let the interval settle, then swipe.
   final Recorder on=new Recorder();Probe s=new Probe(on,false,true);
@@ -230,10 +367,49 @@ public class PadSmoothingRegression {
   int moves=on.count(MOVE);
   check(seen.get(0).type==DOWN&&seen.get(seen.size()-1).type==UP&&on.count(DOWN)==1&&on.count(UP)==1,
         "one DOWN first, one UP last, nothing after the release");
-  check(moves>=2*samples&&moves<=12*samples,"the worker forwards several moves per sample ("+moves+" for "+samples+" samples)");
+  check(moves>=samples&&moves<=20*samples,"the worker forwards the movement in more packets than there were samples ("+moves+" for "+samples+" samples)");
   boolean forward=true,right=true;float px=-1;for(Touch t:seen){if(t.type!=UP){forward&=t.x>=px;px=t.x;}right&=t.pad==1&&t.pointer==0;}
   check(forward&&right,"the positions only advance, all on touchpad 1");
   check(seen.size()>=2&&seen.get(seen.size()-2).x==expectedX(samples*2000,false),"the last move is the last sampled position");
+
+  // Buttons while the pad moves: forwarded by the worker, right behind a pad packet, in order.
+  final Recorder in=new Recorder();final Probe b=new Probe(in,false,true);
+  for(int i=0;i<8;i++){b.state(false,0);sleep(15);}
+  int idle=in.states.size();
+  b.state(false,0,true);b.state(false,0,false);
+  boolean atOnce=in.states.size()==idle+2;for(int i=idle;i<in.states.size();i++)atOnce&=in.states.get(i).thread==Thread.currentThread();
+  check(atOnce&&(in.states.get(idle).buttons&ControllerPacket.A_FLAG)!=0&&(in.states.get(idle+1).buttons&ControllerPacket.A_FLAG)==0,
+        "with pacing on and no pad touched, buttons are still forwarded at once on the caller's thread");
+  final int base=in.states.size();
+  b.state(true,0);sleep(15);
+  b.state(true,2000,true);sleep(15);
+  b.state(true,4000,false);sleep(15);
+  b.state(true,6000,true);b.state(true,8000,false);sleep(15);   // two changes before the worker's next slot
+  b.state(true,10000,true);sleep(15);
+  b.state(false,0,false);
+  check(await(()->in.count(UP)==1&&in.states.size()>=base+6),"every button state sent during a swipe arrives");
+  List<State> held;synchronized(in.states){held=new ArrayList<>(in.states.subList(base,in.states.size()));}
+  boolean order=true,behind=true;boolean expect=false;int presses=0;
+  for(State st:held){
+   boolean aDown=(st.buttons&ControllerPacket.A_FLAG)!=0;
+   if(aDown!=expect){expect=aDown;if(aDown)presses++;behind&=st.thread!=Thread.currentThread()&&st.behindTouch;}
+  }
+  order=presses==3&&!expect;
+  check(order,"in the order they happened: three presses and three releases of A");
+  check(behind,"each one on the worker's thread, behind a pad packet");
+  sleep(120);
+  int rested=in.states.size();
+  b.state(false,0,true);
+  check(in.states.size()==rested+1&&in.states.get(rested).thread==Thread.currentThread(),"once the pad is released and the packets have stopped, buttons go out at once again");
+  b.state(false,0,false);
+
+  // A button state still waiting when the link is lost is forwarded, not dropped.
+  b.state(true,0);sleep(15);b.state(true,3000);sleep(4);
+  int beforeLoss=in.states.size(),upsBefore=in.count(UP);
+  b.state(true,6000,true);
+  b.linkLost();
+  check(in.states.size()==beforeLoss+1&&(in.states.get(beforeLoss).buttons&ControllerPacket.A_FLAG)!=0&&in.count(UP)==upsBefore+1,
+        "link loss forwards a waiting button state and releases the pad");
 
   // Link loss in the middle of a planned segment: one UP, and nothing after it.
   final Recorder lost=new Recorder();Probe l=new Probe(lost,true,true);
@@ -244,7 +420,7 @@ public class PadSmoothingRegression {
   sleep(60);
   List<Touch> ls;synchronized(lost.touches){ls=new ArrayList<>(lost.touches);}
   check(ls.size()==after&&lost.count(DOWN)==1&&lost.count(UP)==1&&ls.get(ls.size()-1).type==UP&&ls.get(ls.size()-1).pointer==1,
-        "link loss sends one UP for the held pad and drops the steps still waiting");
+        "link loss sends one UP for the held pad and drops what was still planned");
   l.linkLost();sleep(20);
   check(lost.touches.size()==after,"a second link loss sends nothing");
 
@@ -259,7 +435,7 @@ public class PadSmoothingRegression {
   a.state(false,0);
   check(await(()->ann.count(UP)==1),"and it is released normally");
 
-  // The diagnostics line names the re-timing so a stream log shows it was active.
+  // The diagnostics line names the pacing so a stream log shows it was active.
   final Recorder lg=new Recorder();Probe g=new Probe(lg,false,true);
   com.limelight.LimeLog.lines.clear();
   g.state(false,0);sleep(15);g.state(true,0);sleep(15);g.state(true,3000);sleep(15);g.state(false,0);
@@ -267,8 +443,8 @@ public class PadSmoothingRegression {
   try{java.lang.reflect.Field due=SteamControllerInput.class.getDeclaredField("padLogDueMs");due.setAccessible(true);due.setLong(g,1);}
   catch(ReflectiveOperationException e){throw new AssertionError(e);}
   g.state(false,0);
-  boolean named=false;synchronized(com.limelight.LimeLog.lines){for(String line:com.limelight.LimeLog.lines)named|=line.contains("pads over")&&line.contains("pad re-timing on: link interval")&&line.contains("moves forwarded to the host left 0 right");}
-  check(named,"the 10 s pad line reports the re-timing, the measured interval and the moves forwarded");
+  boolean named=false;synchronized(com.limelight.LimeLog.lines){for(String line:com.limelight.LimeLog.lines)named|=line.contains("pads over")&&line.contains("pad pacing on: link interval")&&line.contains("one packet per 2.5 ms while a pad moves, steps sent left 0 right")&&line.contains("late wake-ups (worst");}
+  check(named,"the 10 s pad line reports the pacing, the measured interval, the steps sent and the worker's late wake-ups");
  }
 
  public static void main(String[] args){

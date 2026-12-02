@@ -347,6 +347,91 @@ pulse on-time x2.0, master gain setting 76=+6 dB`) and the 10 s summary counts t
 reports (`boosted x52`). Suggested order on the headset: master gain +12 alone (if it works,
 done); otherwise boost +6 with pulse 2x, then adjust each to taste.
 
+### 20.6.2: pad packet pacing (not yet confirmed on hardware)
+
+20.6.1 was reported as still throwing the pointer too far when the right pad is flicked in
+trackball mode (PR #173, 2026-12-01). The same report says the controller behaves normally when a
+host presents it through a virtual device that reports on a fixed 4 ms period, and throws on a
+host that uses the report scheme of this fork's host driver. That points at the timing of the
+reports, not at the positions in them.
+
+What the host does: every pad packet and every button or stick packet becomes a state report the
+moment it arrives, stamped with the arrival time, and 4 ms after the last report the host repeats
+the state by itself. Steam reads a pad's speed from the change between two reports over the time
+between them. A pad step that arrives a fraction of a millisecond after any other report is a
+whole step over almost no time. Not measured inside Steam; inferred from the comparison above and
+from the report timing. Three things in 20.6.1 put a step there:
+
+- Steps were 3 to 3.5 ms apart, half a millisecond ahead of the host's repeat. A packet that
+  arrived a little late came just behind that repeat.
+- Buttons and sticks were sent as they arrived. With a stick moving, a report of its own landed
+  just ahead of a pad step on every sample.
+- A worker that woke late sent what it had missed in one step.
+
+`SteamPadSmoother` was rewritten around the time between packets (client only, the host is not
+changed):
+
+- The change between two samples is still played back over the following interval. Each packet
+  now carries the position on that path for the time that really passed since the previous
+  packet, so travel over time is the finger's speed whatever the spacing turned out to be.
+- While a pad moves one pad packet leaves every 2.5 ms. The last two of a path are spread (1.4 to
+  2.9 ms) so that one falls on its end and the last step before a release is a whole one.
+- After 3.3 ms without a pad packet (a touched pad at rest, a late sample, a held-up worker) the
+  next packet repeats the position the host already has, and movement resumes one slot behind it.
+  What was missed is caught up at 1.25 times the real pace, never in one step. A touched pad that
+  has not changed for 40 ms sends nothing; the host repeats on its own then.
+- While pad packets are flowing, button and stick states are queued and leave right behind a pad
+  packet (`SteamControllerInput.reportInput`). A report without pad movement behind a step costs
+  nothing; ahead of a step it shortens the time that step is measured over.
+- A device that is late for slot after slot gets two packets to restore the timing and then
+  sends movement as it comes, so the pad cannot stop following.
+- Two samples the link delivers together (one was missed) are played one after the other, and
+  the delay is taken back at no more than 1.2 times the pace.
+
+Cost: pad positions reach the host about one Bluetooth interval later, as in 20.6.1. Buttons,
+sticks and triggers wait up to 3.3 ms while a pad is touched and moving (not otherwise). Motion is
+not delayed. About 400 pad packets per second while a pad moves (20.6.1: about 330). The USB
+cable and the puck are not touched.
+
+What this does not fix. The client decides when a packet leaves, not when it arrives. A packet the
+network delays by more than about a millisecond against its neighbours is read too fast or too
+slow, and two packets delivered together still make the second read as a flick. With both pads
+moving at once each pad's travel arrives in every other report. The complete remedy remains the
+host building its reports on a fixed tick.
+
+Model figures (the harness's host model, 2000 swipes on a 15 ms link, half with a stick moving,
+a worker that wakes up to 0.3 ms late and 1 to 4 ms late once in a hundred; the network figures
+are assumptions, not measurements). Share of swipes with a report above twice the finger's top
+speed in the 30 ms before the lift:
+
+| Network | samples as they arrive | 20.6.1 | 20.6.2 |
+|---|---|---|---|
+| no jitter | 99.6 % | 42.5 % | 0.0 % |
+| jitter with a mean of 0.2 ms | 99.6 % | 42.2 % | 0.6 % |
+| jitter with a mean of 0.5 ms, 2 % of packets 2 to 6 ms late | 99.0 % | 68.7 % | 44.3 % |
+
+Slots from 2 to 3 ms were compared on the same model; 2.5 ms gave the fewest fast reports
+(2 ms: 3.4 % and 67 % in the two jitter rows).
+
+How to check on hardware, with the right pad as a mouse and trackball mode on:
+
+1. Setting on (default): flick and lift, with and without a stick held over. The pointer should
+   coast as it does with the controller connected to the PC.
+2. The 10 s pad line ends with `pad pacing on: link interval 15.0 ms, one packet per 2.5 ms while
+   a pad moves, steps sent left 0 right 380, 12 repeats to keep the cadence, 2 re-syncs after a
+   gap, 0 late wake-ups (worst 0.0 ms)`. Many late wake-ups, or a worst value of several
+   milliseconds, mean the device does not hold the pace.
+3. If it still throws with few late wake-ups, the remaining cause is on the way to the host or in
+   it; send the stream log with the pad lines.
+
+Harness: `tools/regression/test_steam_pad_smoothing.py` (67 checks). The planner runs in virtual
+time against a model of the host (a report per packet, a repeat 4.3 ms after the last report) and
+the checks read each report's travel over the time since the previous one: a steady swipe, a
+late worker, a 12 ms stall, a worker that is always late, rest and resume, a late sample, two
+samples delivered together, buttons on every sample, a backlog, re-touch, two pads. Then the
+production input class with its worker: order of pad events, button states in order and behind a
+pad packet, link loss with a state waiting, the announcement path, the log line.
+
 ### 20.6.1: Bluetooth pad re-timing (not yet confirmed on hardware)
 
 Two reports describe the same thing: a pad used as a mouse over Bluetooth feels accelerated
@@ -371,6 +456,8 @@ What does differ over Bluetooth is the cadence, and what the host makes of it:
   pad acceleration, and the size of each mouse move that Windows' pointer ballistics act on.
   The distance of a plain drag is not affected, which matches "turn trackball mode off and it is
   normal".
+
+(Replaced by the pacing in the section above; this is what 20.6.1 shipped.)
 
 *Even out Bluetooth trackpad motion* (`checkbox_steam_controller_pad_smoothing`, on by default,
 Bluetooth only) re-times the pads on the client. `SteamPadSmoother` plays the change between two
