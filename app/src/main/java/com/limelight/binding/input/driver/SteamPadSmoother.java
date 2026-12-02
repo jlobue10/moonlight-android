@@ -1,193 +1,404 @@
 package com.limelight.binding.input.driver;
 
 import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
+import java.util.Iterator;
 
 /**
- * Re-times the trackpad samples of a slow link (Bluetooth LE) to a wired controller's cadence.
+ * Paces the trackpad packets of a slow link (Bluetooth LE) so the host's virtual controller hands
+ * Steam reports whose pad travel matches the time between them.
  *
- * A wired 2026 Steam Controller reports its pads every 4 ms; over Bluetooth LE a sample arrives
- * once per connection interval (11 to 15 ms on Android). The host writes each sample into the
- * virtual wired controller as soon as it arrives and repeats it every 4 ms in between, so Steam
- * sees the pad stand still for three reports and then jump by a whole interval's travel in one.
- * Everything Steam derives from the change per report (the speed a trackball keeps when the finger
- * lifts, its own acceleration, the size of each mouse move Windows' pointer ballistics act on)
- * is then computed from steps several times larger than the same swipe gives on a cable.
+ * What the host does with a pad packet (libvirtualgamepad's Steam Controller profile, and the
+ * hosts that share its design): it builds a state report the moment the packet arrives, stamped
+ * with the arrival time, and when 4 ms pass without a packet it repeats the last state on its
+ * own. A button or stick packet becomes a report of its own in the same way. Steam reads a pad's
+ * speed from the change between two reports over the time between them, so the timing of the
+ * packets is the timing Steam sees. A pad step that arrives half a millisecond after another
+ * report is a whole step of travel over half a millisecond: many times the finger's speed, and
+ * the speed a trackball keeps when the finger lifts. Three things put a step there:
+ * <ul>
+ * <li>the host's own repeat. A link that samples every 15 ms lands behind it every few samples by
+ * chance, and steps sent 3.5 ms apart (20.6.1) left half a millisecond before it and lost that
+ * race whenever a packet was a little late;</li>
+ * <li>a button or stick packet sent just ahead of a pad step, which is every sample while a stick
+ * moves;</li>
+ * <li>this thread waking late and then sending what it missed in one step.</li>
+ * </ul>
  *
- * This class plans the same path in equal steps at most {@link #MAX_STEP_NS} apart: the change
- * between two samples is played back over the following interval, so the output trails the input
- * by just under one interval and every step carries a new position. A link that already delivers
- * at the wired cadence passes through unchanged.
+ * The rules here:
+ * <ul>
+ * <li>The change between two samples is played back over the following interval, so the output
+ * trails the input by about one interval. Each packet carries the position on that path for the
+ * time that has passed since the previous packet, whatever that time turned out to be: travel
+ * over time is the finger's speed in every report.</li>
+ * <li>While a pad moves, one pad packet leaves per slot of {@link #SLOT_NS} (2.5 ms). A step
+ * reads too fast when the network delivers it too soon after the packet before it, or so late
+ * that the host has repeated on its own in between. A shorter slot leaves more room before the
+ * host's repeat and less behind the previous packet, and it sends more packets that can go
+ * wrong. On a model of the host with network jitter, 2.5 ms gave the fewest fast reports of the
+ * lengths from 2 to 3 ms. The last two slots of a path are spread (1.4 to 2.9 ms) so that one
+ * falls on its end: the last step before a release is then a whole one like the others.</li>
+ * <li>When {@link #LATE_NS} (3.3 ms) pass without a pad packet the host is about to repeat, or
+ * has. The next packet then repeats the position the host already has, which is harmless
+ * wherever it lands, and movement resumes one slot behind it. That covers a touched pad at rest,
+ * a path that ran dry because a sample was late, and this thread having been held up. Playback
+ * that fell behind is caught up at 1.25 times the real pace, never in one step.</li>
+ * <li>A device that is late again and again cannot hold this pace. After
+ * {@link #MAX_RESYNCS} such packets the movement is sent as it comes, until a packet leaves on
+ * time again: a pad that reads too fast is better than one that stops following.</li>
+ * <li>With both pads moving they take turns.</li>
+ * </ul>
+ * The owner sends button and stick packets right behind a pad packet while packets are flowing
+ * ({@link #holdsInput}): a report without pad movement directly behind a step costs nothing, one
+ * directly ahead of a step shortens the time that step is measured over.
  *
- * Pure planning, no threads and no clock: the owner passes the time in, serializes every call and
- * hands the events it takes to the host in order.
+ * What a client cannot do: a packet the network delays by more than about a millisecond against
+ * its neighbours still reaches the host that way and is read too fast or too slow, and with both
+ * pads moving at once each pad's travel arrives in every other report.
+ *
+ * Pure planning, no threads and no clock: the owner passes the time in and serializes every call.
  */
 final class SteamPadSmoother {
     static final byte DOWN = 0, MOVE = 1, UP = 2;
 
-    /** Sample intervals up to this are the wired cadence already (4 ms): one event per sample. */
-    static final long PASS_THROUGH_NS = 6_000_000L;
+    /** Time between two pad packets while a pad moves. */
+    static final long SLOT_NS = 2_500_000L;
     /**
-     * Longest gap between two planned steps. Below the host driver's 4 ms repeat timer with room
-     * for jitter, so a repeated (unchanged) report does not slip in between two steps.
+     * Without a pad packet for this long, the next one carries no movement: the host repeats the
+     * state by itself 4 ms after its last report, and the margin is for the network.
      */
-    static final long MAX_STEP_NS = 3_500_000L;
+    static final long LATE_NS = 3_300_000L;
     /** A longer gap between samples is a stall, not a cadence: the path is not stretched over it. */
     static final long MAX_INTERVAL_NS = 40_000_000L;
-    static final int MAX_STEPS = 12;
+    /** Until the link's interval is measured, a sample is played back over this. */
+    static final long DEFAULT_INTERVAL_NS = 15_000_000L;
+    /** How long packets keep flowing after the last change of a touched pad. */
+    static final long ACTIVE_HOLD_NS = 40_000_000L;
+    /** Playback that fell behind advances at this multiple of the real pace at most. */
+    static final int CATCH_UP_NUM = 5, CATCH_UP_DEN = 4;
+    /** Packets that may be spent on restoring the timing before movement is sent late anyway. */
+    static final int MAX_RESYNCS = 2;
+    /** Path left for which the slots are spread to end on it: one more packet, or two. */
+    private static final long END_ONE_NS = SLOT_NS * 23 / 20, END_TWO_NS = SLOT_NS * 43 / 20;
+    /** With nothing to send in a slot, look again after this. */
+    private static final long RECHECK_NS = SLOT_NS / 4;
 
     static final class Event {
         final int pad;
         final byte type;
         final float x, y, pressure;
-        final long dueNs;
+        /** A MOVE that repeats the position the host already has. */
+        final boolean repeat;
 
-        Event(int pad, byte type, float x, float y, float pressure, long dueNs) {
+        Event(int pad, byte type, float x, float y, float pressure, boolean repeat) {
             this.pad = pad;
             this.type = type;
             this.x = x;
             this.y = y;
             this.pressure = pressure;
-            this.dueNs = dueNs;
+            this.repeat = repeat;
+        }
+    }
+
+    /** One entry of a pad's plan: a touch going down, a point of its path (MOVE), or its release. */
+    private static final class Item {
+        final byte type;
+        final long t;
+        final float x, y, pressure;
+
+        Item(byte type, long t, float x, float y, float pressure) {
+            this.type = type;
+            this.t = t;
+            this.x = x;
+            this.y = y;
+            this.pressure = pressure;
         }
     }
 
     @SuppressWarnings("unchecked")
-    private final ArrayDeque<Event>[] pending = new ArrayDeque[]{new ArrayDeque<Event>(), new ArrayDeque<Event>()};
+    private final ArrayDeque<Item>[] plan = new ArrayDeque[]{new ArrayDeque<Item>(), new ArrayDeque<Item>()};
+    /** Path points waiting in each plan. */
+    private final int[] knots = new int[2];
     /** Touch state as of the last sample planned. */
     private final boolean[] sampledDown = new boolean[2];
-    /** Touch state as of the last event taken, which is what the host has been told. */
+    /** Touch state the host has been told. */
     private final boolean[] hostDown = new boolean[2];
-    /** Where the planned path of each pad ends. */
+    /** Where and when the planned path of each pad ends. */
+    private final long[] endT = new long[2];
     private final float[] endX = new float[2], endY = new float[2], endPressure = new float[2];
-    /** Due time of the last event planned for the current touch, and the step of its last segment. */
-    private final long[] lastDueNs = new long[2], lastStepNs = new long[2];
+    /** Playback: the path point last passed, the time played up to, and the position last sent. */
+    private final long[] fromT = new long[2], playNs = new long[2];
+    private final float[] fromX = new float[2], fromY = new float[2], fromPressure = new float[2];
+    private final float[] sentX = new float[2], sentY = new float[2], sentPressure = new float[2];
+    /** Scratch result of {@link #evaluate}. */
+    private float evalX, evalY, evalPressure;
 
-    /** Steps a movement is divided into for a link that delivers one sample per intervalNs. */
-    static int stepsFor(long intervalNs) {
-        if (intervalNs <= PASS_THROUGH_NS) {
-            return 1;
+    private boolean anyPacket;
+    private long lastPacketNs, slotNs, activeUntilNs;
+    private int lastPad = 1;
+    /** Packets spent on restoring the timing since one last left on time. */
+    private int resyncStreak;
+
+    /**
+     * Diagnostics since the last {@link #resetStats}: packets that repeated a position because
+     * nothing had moved, and those that did so to restore the timing ahead of a movement.
+     */
+    int statRepeats, statResyncs;
+
+    /**
+     * Over how long a sample's change is played back: the interval, shortened when the path
+     * already reaches further ahead than it should, so playback cannot fall behind without
+     * bound. A quarter of an interval ahead is left alone (samples do not arrive evenly). Beyond
+     * that a quarter of the excess is taken back per sample: two samples the link delivered
+     * together after a missed one then read at most 1.2 times too fast for a few samples,
+     * instead of all at once. Only a path more than two intervals ahead (samples arriving much
+     * faster than the measured interval) is played at four times the pace.
+     */
+    static long playbackNs(long intervalNs, long aheadNs) {
+        long span = intervalNs <= 0 ? DEFAULT_INTERVAL_NS : Math.min(intervalNs, MAX_INTERVAL_NS);
+        if (span < 2 * SLOT_NS) {
+            return 0;       // nothing to divide: the position is taken as sampled
         }
-        long span = Math.min(intervalNs, MAX_INTERVAL_NS);
-        return (int) Math.min(MAX_STEPS, (span + MAX_STEP_NS - 1) / MAX_STEP_NS);
+        if (aheadNs > 2 * span) {
+            return span / 4;
+        }
+        if (aheadNs > span / 4) {
+            return Math.max(span / 2, span - (aheadNs - span / 4) / 4);
+        }
+        return span;
     }
 
     /**
-     * Plans the events for one pad sample.
+     * Plans one pad sample.
      *
      * @param nowNs      arrival time of the sample (monotonic)
-     * @param intervalNs the link's current sample interval
+     * @param intervalNs the link's current sample interval, 0 while it is not measured
      * @param touched    the pad's touch bit; the position is ignored when false
      */
     void sample(int pad, long nowNs, long intervalNs, boolean touched, float x, float y, float pressure) {
         if (touched) {
             if (!sampledDown[pad]) {
                 sampledDown[pad] = true;
-                // A new touch waits behind the release of the previous one, never ahead of it.
-                Event last = pending[pad].peekLast();
-                plan(pad, DOWN, x, y, pressure, last == null ? nowNs : Math.max(nowNs, last.dueNs));
-                lastStepNs[pad] = 0;
+                plan[pad].addLast(new Item(DOWN, nowNs, x, y, pressure));
+                endT[pad] = nowNs;
             } else if (x != endX[pad] || y != endY[pad] || pressure != endPressure[pad]) {
-                int steps = stepsFor(intervalNs);
-                long span = Math.min(intervalNs, MAX_INTERVAL_NS);
-                long step = steps == 1 ? 0 : span / steps;
-                // One step after the previous one: a sample that arrives early does not bunch
-                // its steps against the last ones, and a late one starts at once.
-                long start = Math.max(nowNs, lastDueNs[pad] + step);
-                if (start - nowNs > span) {
-                    // More than a whole interval behind (samples arriving faster than the
-                    // measured cadence): skip what is still waiting rather than fall further back.
-                    dropPendingMoves(pad);
-                    start = nowNs;
+                if (hostDown[pad] && plan[pad].isEmpty() && playNs[pad] < nowNs) {
+                    // Nothing was being played: the playback clock rested with the pad.
+                    playNs[pad] = nowNs;
                 }
-                float fromX = endX[pad], fromY = endY[pad], fromPressure = endPressure[pad];
-                for (int k = 1; k < steps; k++) {
-                    float t = (float) k / steps;
-                    plan(pad, MOVE, fromX + (x - fromX) * t, fromY + (y - fromY) * t,
-                            fromPressure + (pressure - fromPressure) * t, start + (k - 1) * step);
+                long start = Math.max(nowNs, endT[pad]);
+                long duration = playbackNs(intervalNs, endT[pad] - nowNs);
+                if (start > endT[pad]) {
+                    // The pad rested until this sample arrived.
+                    addKnot(pad, start, endX[pad], endY[pad], endPressure[pad]);
                 }
-                plan(pad, MOVE, x, y, pressure, start + (steps - 1) * step);
-                lastStepNs[pad] = step;
+                addKnot(pad, start + duration, x, y, pressure);
+                endT[pad] = start + duration;
+            } else {
+                return;
             }
             endX[pad] = x;
             endY[pad] = y;
             endPressure[pad] = pressure;
+            activeUntilNs = nowNs + ACTIVE_HOLD_NS;
         } else if (sampledDown[pad]) {
             sampledDown[pad] = false;
-            // The release follows the last step at the same pace: a wired controller's report
-            // after the last position is the one that clears the touch bit.
-            plan(pad, UP, 0, 0, 0, Math.max(nowNs, lastDueNs[pad] + lastStepNs[pad]));
+            plan[pad].addLast(new Item(UP, nowNs, 0, 0, 0));
+            activeUntilNs = nowNs + ACTIVE_HOLD_NS;
         }
     }
 
-    private void plan(int pad, byte type, float x, float y, float pressure, long dueNs) {
-        pending[pad].addLast(new Event(pad, type, x, y, pressure, dueNs));
-        lastDueNs[pad] = dueNs;
+    private void addKnot(int pad, long t, float x, float y, float pressure) {
+        plan[pad].addLast(new Item(MOVE, t, x, y, pressure));
+        knots[pad]++;
     }
 
-    /** Removes the steps still waiting at the end of a pad's plan; a DOWN or UP stays. */
-    private void dropPendingMoves(int pad) {
-        ArrayDeque<Event> queue = pending[pad];
-        while (!queue.isEmpty() && queue.peekLast().type == MOVE) {
-            queue.pollLast();
-        }
+    /** True while packets are due: something is planned, or a touched pad changed lately. */
+    private boolean hasWork(long nowNs) {
+        return !plan[0].isEmpty() || !plan[1].isEmpty()
+                || (nowNs < activeUntilNs && (hostDown[0] || hostDown[1]));
     }
 
     /**
-     * Removes and returns the events due by nowNs, in order. Steps of one pad that came due
-     * together (the caller woke late) collapse into the newest, so they do not reach the host as a
-     * burst; a DOWN or an UP is never dropped. What is returned counts as told to the host.
+     * True while pad packets are flowing. The owner then sends its button and stick packets right
+     * behind the next pad packet instead of at once (see the class comment).
      */
-    List<Event> take(long nowNs) {
-        List<Event> due = null;
-        for (;;) {
-            Event left = pending[0].peekFirst(), right = pending[1].peekFirst();
-            Event next = left == null ? right : right == null ? left : (right.dueNs < left.dueNs ? right : left);
-            if (next == null || next.dueNs > nowNs) {
-                break;
+    boolean holdsInput(long nowNs) {
+        return hasWork(nowNs);
+    }
+
+    /** When to call {@link #poll} next, or Long.MAX_VALUE while there is nothing to send. */
+    long nextPollNs(long nowNs) {
+        return hasWork(nowNs) ? slotNs : Long.MAX_VALUE;
+    }
+
+    /**
+     * The pad packet to send now, or null when none is due. What is returned counts as told to
+     * the host.
+     */
+    Event poll(long nowNs) {
+        if (nowNs < slotNs || !hasWork(nowNs)) {
+            return null;
+        }
+        // A touch going down or up first; the pad that did not go last is asked first.
+        for (int k = 0; k < 2; k++) {
+            int pad = (lastPad + 1 + k) & 1;
+            Item head = plan[pad].peekFirst();
+            if (head == null) {
+                continue;
             }
-            pending[next.pad].pollFirst();
-            if (due == null) {
-                due = new ArrayList<>();
-            }
-            if (next.type == DOWN) {
-                hostDown[next.pad] = true;
-            } else if (next.type == UP) {
-                hostDown[next.pad] = false;
-            } else {
-                int previous = lastIndexOf(due, next.pad);
-                if (previous >= 0 && due.get(previous).type == MOVE) {
-                    due.set(previous, next);
+            if (!hostDown[pad]) {
+                if (head.type != DOWN) {
+                    // Not reachable while every plan starts with its DOWN; never wait on it.
+                    plan[pad].clear();
+                    knots[pad] = 0;
                     continue;
                 }
+                plan[pad].pollFirst();
+                hostDown[pad] = true;
+                // Playback starts at the time the touch was sampled: a DOWN that waited (behind
+                // the previous release) is caught up like any other delay, without a jump.
+                playNs[pad] = fromT[pad] = head.t;
+                fromX[pad] = sentX[pad] = head.x;
+                fromY[pad] = sentY[pad] = head.y;
+                fromPressure[pad] = sentPressure[pad] = head.pressure;
+                return sent(nowNs, new Event(pad, DOWN, head.x, head.y, head.pressure, false), false);
             }
-            due.add(next);
-        }
-        return due == null ? Collections.<Event>emptyList() : due;
-    }
-
-    private static int lastIndexOf(List<Event> events, int pad) {
-        for (int i = events.size() - 1; i >= 0; i--) {
-            if (events.get(i).pad == pad) {
-                return i;
+            if (head.type == UP) {
+                plan[pad].pollFirst();
+                hostDown[pad] = false;
+                return sent(nowNs, new Event(pad, UP, 0, 0, 0, false), false);
             }
         }
-        return -1;
-    }
-
-    /** Due time of the next waiting event, or Long.MAX_VALUE when nothing waits. */
-    long nextDueNs() {
-        Event left = pending[0].peekFirst(), right = pending[1].peekFirst();
-        if (left == null) {
-            return right == null ? Long.MAX_VALUE : right.dueNs;
+        // Then one step of movement, covering the time since the previous packet.
+        long gapNs = anyPacket ? nowNs - lastPacketNs : Long.MAX_VALUE / 8;
+        boolean late = gapNs >= LATE_NS;
+        boolean resync = late && resyncStreak < MAX_RESYNCS;
+        int moving = (hostDown[0] && knots[0] > 0 ? 1 : 0) + (hostDown[1] && knots[1] > 0 ? 1 : 0);
+        // With both pads moving each is served every other packet. (When this packet is to
+        // restore the timing the limit only decides whether a movement is due at all.)
+        long maxAdvanceNs = resync ? Long.MAX_VALUE / 8 : gapNs / CATCH_UP_DEN * CATCH_UP_NUM * Math.max(1, moving);
+        for (int k = 0; k < 2; k++) {
+            int pad = (lastPad + 1 + k) & 1;
+            if (!hostDown[pad] || knots[pad] == 0) {
+                continue;
+            }
+            long target = Math.min(nowNs, playNs[pad] + maxAdvanceNs);
+            if (target <= playNs[pad]) {
+                continue;
+            }
+            evaluate(pad, target, false);
+            boolean changes = evalX != sentX[pad] || evalY != sentY[pad] || evalPressure != sentPressure[pad];
+            if (changes && resync) {
+                // The host has repeated the state by itself since our last packet, or is about
+                // to. Movement right behind that repeat would be read as a flick: this packet
+                // moves nothing, and the movement resumes one slot behind it.
+                statResyncs++;
+                return sent(nowNs, new Event(pad, MOVE, sentX[pad], sentY[pad], sentPressure[pad], true), true);
+            }
+            evaluate(pad, target, true);
+            playNs[pad] = target;
+            if (evalX == sentX[pad] && evalY == sentY[pad] && evalPressure == sentPressure[pad]) {
+                // A stretch of the path where the pad rests: passed without a packet of its own.
+                continue;
+            }
+            sentX[pad] = evalX;
+            sentY[pad] = evalY;
+            sentPressure[pad] = evalPressure;
+            return sent(nowNs, new Event(pad, MOVE, evalX, evalY, evalPressure, false), false);
         }
-        return right == null ? left.dueNs : Math.min(left.dueNs, right.dueNs);
+        // Nothing moved. Keep the host from repeating on its own while packets are flowing.
+        int pad = hostDown[lastPad] ? lastPad : hostDown[lastPad ^ 1] ? (lastPad ^ 1) : -1;
+        if (pad < 0) {
+            activeUntilNs = 0;
+            return null;
+        }
+        if (!late) {
+            slotNs = Math.min(nowNs + RECHECK_NS, lastPacketNs + LATE_NS);
+            return null;
+        }
+        statRepeats++;
+        return sent(nowNs, new Event(pad, MOVE, sentX[pad], sentY[pad], sentPressure[pad], true), false);
     }
 
-    boolean hasPending() {
-        return !pending[0].isEmpty() || !pending[1].isEmpty();
+    /**
+     * The path position of a pad at playback time tNs, into evalX/evalY/evalPressure. With consume
+     * the path points passed are removed and become the start of the stretch being played.
+     */
+    private void evaluate(int pad, long tNs, boolean consume) {
+        long t0 = fromT[pad];
+        float x0 = fromX[pad], y0 = fromY[pad], p0 = fromPressure[pad];
+        boolean between = false;
+        for (Iterator<Item> it = plan[pad].iterator(); it.hasNext(); ) {
+            Item item = it.next();
+            if (item.type != MOVE) {
+                break;
+            }
+            if (tNs >= item.t || item.t <= t0) {
+                t0 = item.t;
+                x0 = item.x;
+                y0 = item.y;
+                p0 = item.pressure;
+                if (consume) {
+                    it.remove();
+                    knots[pad]--;
+                }
+                continue;
+            }
+            float f = (float) (tNs - t0) / (float) (item.t - t0);
+            evalX = x0 + (item.x - x0) * f;
+            evalY = y0 + (item.y - y0) * f;
+            evalPressure = p0 + (item.pressure - p0) * f;
+            between = true;
+            break;
+        }
+        if (!between) {
+            evalX = x0;
+            evalY = y0;
+            evalPressure = p0;
+        }
+        if (consume) {
+            fromT[pad] = t0;
+            fromX[pad] = x0;
+            fromY[pad] = y0;
+            fromPressure[pad] = p0;
+        }
+    }
+
+    private Event sent(long nowNs, Event event, boolean resync) {
+        // Keep the slots where they were while this one was served on time; after a delay they
+        // restart here, so the next packet is a full slot behind this one.
+        boolean onTime = anyPacket && nowNs - slotNs < SLOT_NS / 2;
+        long nextNs = onTime ? slotNs + SLOT_NS : nowNs + SLOT_NS;
+        // A packet that left on time ends a run of late ones.
+        resyncStreak = resync ? resyncStreak + 1 : onTime ? 0 : resyncStreak;
+        // Near the end of a path the slots are spread so that one falls on the end. Otherwise the
+        // last step would be whatever was left, sent a full slot after the one before it: the
+        // last report before a release would read anything from nothing to the finger's speed.
+        int moving = hostDown[0] && knots[0] > 0 ? (hostDown[1] && knots[1] > 0 ? -1 : 0)
+                : hostDown[1] && knots[1] > 0 ? 1 : -1;
+        if (moving >= 0 && playNs[moving] == nowNs) {
+            long remainingNs = endT[moving] - nowNs;
+            if (remainingNs > 0 && remainingNs < END_TWO_NS) {
+                // One more packet for up to 1.15 slots of path, two for up to 2.15: the gaps stay
+                // between 0.575 and 1.15 slots, clear of LATE_NS and of the packet behind.
+                long packets = remainingNs < END_ONE_NS ? 1 : 2;
+                nextNs = nowNs + Math.max(remainingNs / packets, SLOT_NS / 2);
+            }
+        }
+        slotNs = nextNs;
+        anyPacket = true;
+        lastPacketNs = nowNs;
+        lastPad = event.pad;
+        for (int pad = 0; pad < 2; pad++) {
+            if (knots[pad] == 0 && hostDown[pad] && playNs[pad] < nowNs) {
+                playNs[pad] = nowNs;
+            }
+        }
+        return event;
+    }
+
+    void resetStats() {
+        statRepeats = statResyncs = 0;
     }
 
     /**
@@ -199,10 +410,11 @@ final class SteamPadSmoother {
     int clear() {
         int mask = (hostDown[0] ? 1 : 0) | (hostDown[1] ? 2 : 0);
         for (int pad = 0; pad < 2; pad++) {
-            pending[pad].clear();
+            plan[pad].clear();
+            knots[pad] = 0;
             sampledDown[pad] = hostDown[pad] = false;
-            lastStepNs[pad] = 0;
         }
+        activeUntilNs = 0;
         return mask;
     }
 }

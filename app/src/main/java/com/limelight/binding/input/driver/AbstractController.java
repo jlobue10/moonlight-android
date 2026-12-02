@@ -57,6 +57,16 @@ public abstract class AbstractController {
                 rightStickX, rightStickY, leftTrigger, rightTrigger);
     }
 
+    /**
+     * Reports a state captured earlier, for a driver that sends its input on a schedule of its
+     * own (the fields may have moved on by the time it goes out).
+     */
+    protected void reportInput(int buttonFlags, float leftStickX, float leftStickY,
+                               float rightStickX, float rightStickY, float leftTrigger, float rightTrigger) {
+        listener.reportControllerState(deviceId, buttonFlags, leftStickX, leftStickY,
+                rightStickX, rightStickY, leftTrigger, rightTrigger);
+    }
+
     // New method to report motion events
     protected void reportMotion() {
         listener.reportControllerMotion(deviceId, MoonBridge.LI_MOTION_TYPE_GYRO, gyroX, gyroY, gyroZ);
