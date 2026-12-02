@@ -347,6 +347,66 @@ pulse on-time x2.0, master gain setting 76=+6 dB`) and the 10 s summary counts t
 reports (`boosted x52`). Suggested order on the headset: master gain +12 alone (if it works,
 done); otherwise boost +6 with pulse 2x, then adjust each to taste.
 
+### 20.6.3: pad packets are no longer discarded before they are sent (not yet confirmed on hardware)
+
+First hardware result for 20.6.2 (PR #173, 2026-12-02, a Galaxy Tab on Wi-Fi 6 reaching the
+host through a VPN): "much closer", less added acceleration, still some depending on the
+release. The stream log of that session, two 10 s windows of right-pad flicks:
+
+| | window 1 | window 2 |
+|---|---|---|
+| link interval | 14.9 ms | 14.9 ms |
+| touches | 11 | 11 |
+| steps sent | 1655 | 1103 |
+| late wake-ups (worst) | 20 (3.6 ms) | 14 (5.0 ms) |
+| re-syncs after a gap | 21 | 17 |
+
+So the tablet holds the pace: about 99 slots in 100 leave on time, and a late one costs a packet
+without movement and a short catch-up, not a jump. The log says nothing about how the packets
+arrived; a client cannot see that.
+
+What reading the sending path turned up. A pad MOVE packet is sent as an unreliable ENet packet
+(`LiSendControllerTouchEvent2`; only DOWN and UP are reliable). ENet has a throttle for those:
+whenever a round trip takes longer than the best mean of the last 5 seconds plus twice the
+variance, it discards a share of the unreliable packets it is asked to send, 1 in 32 after one
+such round trip and more with each further one (22 % after four), until as many round trips come
+back at or below that best. moonlight-common-c never changed ENet's defaults, and a reliable
+ping every 100 ms feeds the throttle ten round trips a second. On Wi-Fi and through a VPN round
+trips vary all the time, so the client was discarding some of its own pad packets.
+
+Why one missing packet matters at this pace: packets are 2.5 ms apart, so the next one arrives
+5 ms after the last. The host has repeated the old position by itself at 4 ms, and the packet
+that follows carries two slots of travel 1 ms behind that repeat: five times the finger's speed
+in one report. The pacing of 20.6.2 assumed every packet it sent would leave.
+
+The change (client only): the control stream now keeps ENet's throttle fully open on its own
+side (`keepUnreliableEnetPackets` in common-c's `ControlStream.c`, applied once the connection
+is verified, because ENet compares both sides' throttle settings during the handshake). This
+covers every unreliable input packet: controller touchpad, motion, screen touch and pen
+movement. These are a few dozen bytes each, so nothing is gained by sending fewer of them.
+Reliable packets were never discarded. The host is not changed.
+
+Model figures, all with assumed network numbers and nothing measured on a host. ENet's throttle
+rules fed with round trips that vary by a few ms, with an occasional slow one, around a steady
+base of 3 ms or 30 ms discard 0.2 to 1.1 % of the unreliable packets; with a 30 ms base that
+drifts by 4 ms over tens of seconds (a VPN path) about 10 %. On the host model, packets sent
+exactly every 2.5 ms with 1 % of them missing and no jitter: 11 % of swipes have a report above
+four times the finger's speed in the 30 ms before the lift. With none missing and jitter with a
+mean of 0.2 ms: 0.3 %.
+
+What this does not fix. A packet the network itself loses has the same effect, and so does one
+that arrives more than 1.5 ms late against the packet before it. A shorter slot would survive a
+single missing packet (two slots of 1.75 ms stay under the host's 4 ms), but on the model it
+reads worse with jitter alone (10 % of swipes with a report above twice the speed, against 1 %),
+so the slot stays at 2.5 ms until a test on a local network says otherwise.
+
+How to check: the same flick-and-lift test as for 20.6.2, first on the local network, then
+remote. The pad line in the log does not change.
+
+Harness: common-c `tests/test_enet_throttle.c` runs ENet's own throttle update on a peer set up
+as the control stream leaves it (ENet's defaults discard 700 of 3200 packets after four slow
+round trips; the control stream's peer discards none after 1000).
+
 ### 20.6.2: pad packet pacing (not yet confirmed on hardware)
 
 20.6.1 was reported as still throwing the pointer too far when the right pad is flicked in
