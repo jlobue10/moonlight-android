@@ -133,9 +133,19 @@ public abstract class SteamControllerInput extends AbstractController {
     private final int[] padLogSmoothedMoves = new int[2];
     private int padLogLateWakes;
     private long padLogWorstLateNs;
+    // The same for the link (link thread only): state reports that arrived more than half an
+    // interval late, and the longest time between two of them.
+    private int padLogLateSamples;
+    private long padLogWorstSampleGapNs;
     private static final long PAD_WORKER_IDLE_NS = 2_000_000_000L;
     private static final long PAD_EMIT_WAIT_MS = 50;
     private static final long PAD_LATE_LOG_NS = 1_000_000L;
+    // The worker sleeps until this long before a slot and watches the clock for the rest. The
+    // tester's 20.6.3 log showed a tablet waking more than 1 ms late for 2 % of its slots (worst
+    // 4.4 ms), and every such slot costs a packet without movement and a delay to take back. A
+    // wake-up that is late by less than this now costs nothing. The price is a thread that is
+    // busy for up to 1 ms of every 2.5 ms while a pad moves, and only then.
+    private static final long PAD_SPIN_NS = 1_000_000L;
 
     /** A button and stick state as it was when the link thread decided to send it. */
     private static final class InputState {
@@ -491,6 +501,10 @@ public abstract class SteamControllerInput extends AbstractController {
             long sinceLast = nowNs - lastStateNs;
             // A gap this long is a stall or a reconnect, not the link's cadence.
             if (sinceLast > 0 && sinceLast < 100_000_000L) {
+                if (stateIntervalNs != 0 && sinceLast > stateIntervalNs + stateIntervalNs / 2) {
+                    padLogLateSamples++;
+                }
+                padLogWorstSampleGapNs = Math.max(padLogWorstSampleGapNs, sinceLast);
                 stateIntervalNs = stateIntervalNs == 0 ? sinceLast : stateIntervalNs + (sinceLast - stateIntervalNs) / 8;
             }
         }
@@ -664,10 +678,20 @@ public abstract class SteamControllerInput extends AbstractController {
                 // The planner sizes each step by the time that really passed, so waking a little
                 // late costs nothing; only a delay past its LATE_NS makes it spend a packet on
                 // restoring the timing. Woken early (a new sample), the next round parks again.
+                // For a slot the sleep ends PAD_SPIN_NS early and the clock is watched for the
+                // rest (no lock is held here), so a late wake-up of up to that long is on time.
                 sleptForNs = slot ? nextNs : Long.MAX_VALUE;
                 long remainingNs = nextNs - System.nanoTime();
-                if (remainingNs > 0) {
-                    LockSupport.parkNanos(padSmoother, remainingNs);
+                if (!slot) {
+                    if (remainingNs > 0) {
+                        LockSupport.parkNanos(padSmoother, remainingNs);
+                    }
+                } else if (remainingNs > PAD_SPIN_NS) {
+                    LockSupport.parkNanos(padSmoother, remainingNs - PAD_SPIN_NS);
+                } else {
+                    while (System.nanoTime() < nextNs) {
+                        // a slot is at most PAD_SPIN_NS away
+                    }
                 }
             }
         } finally {
@@ -708,8 +732,8 @@ public abstract class SteamControllerInput extends AbstractController {
                         padLogPath[pad] / 65536d));
             }
             if (padSmoother != null) {
-                int leftSent, rightSent, repeats, resyncs, lateWakes;
-                long worstLateNs;
+                int leftSent, rightSent, repeats, resyncs, lateWakes, steps;
+                long worstLateNs, behindNs, worstBehindNs;
                 synchronized (padSmoother) {
                     leftSent = padLogSmoothedMoves[0];
                     rightSent = padLogSmoothedMoves[1];
@@ -717,16 +741,25 @@ public abstract class SteamControllerInput extends AbstractController {
                     resyncs = padSmoother.statResyncs;
                     lateWakes = padLogLateWakes;
                     worstLateNs = padLogWorstLateNs;
+                    steps = padSmoother.statSteps;
+                    behindNs = padSmoother.statBehindNs;
+                    worstBehindNs = padSmoother.statWorstBehindNs;
                 }
                 // Repeats keep the cadence while a touched pad has nothing new; a re-sync is the
                 // packet without movement that restarts it after a gap. Late wake-ups are this
                 // thread's own delays past a slot (more than 1 ms): many of them, or a large
-                // worst value, mean the device cannot hold the cadence.
+                // worst value, mean the device cannot hold the cadence. Late state reports are
+                // the link's (more than half an interval behind the previous one). "Behind" is
+                // how far playback trailed its plan when a step was due: what the late wake-ups
+                // and late reports left to take back.
                 sb.append(String.format(Locale.ROOT,
-                        "; pad pacing on: link interval %.1f ms, one packet per %.1f ms while a pad moves, steps sent left %d right %d,"
-                                + " %d repeats to keep the cadence, %d re-syncs after a gap, %d late wake-ups (worst %.1f ms)",
-                        stateIntervalNs / 1e6, SteamPadSmoother.SLOT_NS / 1e6, leftSent, rightSent,
-                        repeats, resyncs, lateWakes, worstLateNs / 1e6));
+                        "; pad pacing on: link interval %.1f ms (%d state reports late, longest gap %.1f ms), one packet per %.1f ms while a pad moves, steps sent left %d right %d,"
+                                + " %d repeats to keep the cadence, %d re-syncs after a gap, %d late wake-ups (worst %.1f ms),"
+                                + " playback behind %.1f ms on average (worst %.1f ms)",
+                        stateIntervalNs / 1e6, padLogLateSamples, padLogWorstSampleGapNs / 1e6,
+                        SteamPadSmoother.SLOT_NS / 1e6, leftSent, rightSent,
+                        repeats, resyncs, lateWakes, worstLateNs / 1e6,
+                        steps > 0 ? behindNs / 1e6 / steps : 0d, worstBehindNs / 1e6));
             }
             LimeLog.info(sb.toString());
         }
@@ -740,6 +773,8 @@ public abstract class SteamControllerInput extends AbstractController {
         }
         padLogDueMs = now + 10_000;
         padLogStateReports = 0;
+        padLogLateSamples = 0;
+        padLogWorstSampleGapNs = 0;
         for (int pad = 0; pad < 2; pad++) {
             padLogDowns[pad] = padLogUps[pad] = padLogMoves[pad] = padLogRepeats[pad] = 0;
             padLogPath[pad] = padLogMaxStep[pad] = 0;
