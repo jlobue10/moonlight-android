@@ -36,8 +36,9 @@ boundaries. See each script for the exact boundary being replaced.
 - `test_controller_motion.py`: actual motion rate handling; SensorManager cap, driver-fed
   250 Hz, burst-tolerant decimation with the production constants.
 - `test_steam_pad_smoothing.py`: Bluetooth trackpad pacing; the planner in virtual
-  time against a model of the host's reports (speed per report, late worker, stall,
-  rest, late and doubled samples, buttons behind a pad packet, backlog, release) and
+  time against a model of the host's reports (speed per report, late worker, one late
+  wake-up and what it costs, a late wake-up before a lift, stalls, rest, late, early
+  and doubled samples, buttons behind a pad packet, backlog, release) and
   the production input class with its worker thread (order of pad events and button
   states, link loss, announcement).
 - `test_steam_ble.py`: actual BLE driver; queue limits, stale callbacks,

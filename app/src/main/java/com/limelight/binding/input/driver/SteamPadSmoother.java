@@ -40,8 +40,15 @@ import java.util.Iterator;
  * <li>When {@link #LATE_NS} (3.3 ms) pass without a pad packet the host is about to repeat, or
  * has. The next packet then repeats the position the host already has, which is harmless
  * wherever it lands, and movement resumes one slot behind it. That covers a touched pad at rest,
- * a path that ran dry because a sample was late, and this thread having been held up. Playback
- * that fell behind is caught up at 1.25 times the real pace, never in one step.</li>
+ * a path that ran dry because a sample was late, and this thread having been held up.</li>
+ * <li>Playback that fell behind closes the distance by degrees, never in one step: each packet
+ * carries the travel of the time since the previous one, plus that travel times the delay over
+ * {@link #CATCH_UP_TAU_NS} (80 ms). A delay of 5 ms, which is what one late wake-up of this
+ * thread costs, is played 6 % faster than the finger moved and is gone again after a quarter of
+ * a second. (Up to 20.6.3 every delay was taken back at 1.25 times the pace. A device that is
+ * late for one packet in fifty then read a quarter too fast for about a fifth of the time, and
+ * a trackball released in such a stretch kept that speed.) Only a delay of 20 ms or more is
+ * taken back at 1.25 times the pace, so that the pad cannot fall behind without bound.</li>
  * <li>A device that is late again and again cannot hold this pace. After
  * {@link #MAX_RESYNCS} such packets the movement is sent as it comes, until a packet leaves on
  * time again: a pad that reads too fast is better than one that stops following.</li>
@@ -73,8 +80,13 @@ final class SteamPadSmoother {
     static final long DEFAULT_INTERVAL_NS = 15_000_000L;
     /** How long packets keep flowing after the last change of a touched pad. */
     static final long ACTIVE_HOLD_NS = 40_000_000L;
-    /** Playback that fell behind advances at this multiple of the real pace at most. */
-    static final int CATCH_UP_NUM = 5, CATCH_UP_DEN = 4;
+    /**
+     * How fast a delay is taken back: playback that is behind by d runs 1 + d / this times as
+     * fast as the finger moved (see the class comment).
+     */
+    static final long CATCH_UP_TAU_NS = 80_000_000L;
+    /** The delay that counts at most: a quarter of {@link #CATCH_UP_TAU_NS}, so 1.25 times the pace. */
+    static final long CATCH_UP_MAX_LAG_NS = CATCH_UP_TAU_NS / 4;
     /** Packets that may be spent on restoring the timing before movement is sent late anyway. */
     static final int MAX_RESYNCS = 2;
     /** Path left for which the slots are spread to end on it: one more packet, or two. */
@@ -137,21 +149,33 @@ final class SteamPadSmoother {
     private int lastPad = 1;
     /** Packets spent on restoring the timing since one last left on time. */
     private int resyncStreak;
+    /**
+     * Near the end of a path: how far the next step of a pad may advance playback, so that the
+     * last steps share what is left (see {@link #sent}). Long.MAX_VALUE otherwise.
+     */
+    private final long[] endStepNs = {Long.MAX_VALUE, Long.MAX_VALUE};
 
     /**
      * Diagnostics since the last {@link #resetStats}: packets that repeated a position because
      * nothing had moved, and those that did so to restore the timing ahead of a movement.
      */
     int statRepeats, statResyncs;
+    /**
+     * Movement packets since the last {@link #resetStats}, and how far playback was behind its
+     * plan when each was due: the sum over those packets and the largest value.
+     */
+    int statSteps;
+    long statBehindNs, statWorstBehindNs;
 
     /**
      * Over how long a sample's change is played back: the interval, shortened when the path
      * already reaches further ahead than it should, so playback cannot fall behind without
      * bound. A quarter of an interval ahead is left alone (samples do not arrive evenly). Beyond
-     * that a quarter of the excess is taken back per sample: two samples the link delivered
-     * together after a missed one then read at most 1.2 times too fast for a few samples,
-     * instead of all at once. Only a path more than two intervals ahead (samples arriving much
-     * faster than the measured interval) is played at four times the pace.
+     * that an eighth of the excess is taken back per sample: two samples the link delivered
+     * together after a missed one then read at most 1.1 times too fast, instead of all at once
+     * (a quarter of the excess, up to 20.6.3, made that 1.23 times). Only a path more than two
+     * intervals ahead (samples arriving much faster than the measured interval) is played at
+     * four times the pace.
      */
     static long playbackNs(long intervalNs, long aheadNs) {
         long span = intervalNs <= 0 ? DEFAULT_INTERVAL_NS : Math.min(intervalNs, MAX_INTERVAL_NS);
@@ -162,7 +186,7 @@ final class SteamPadSmoother {
             return span / 4;
         }
         if (aheadNs > span / 4) {
-            return Math.max(span / 2, span - (aheadNs - span / 4) / 4);
+            return Math.max(span / 2, span - (aheadNs - span / 4) / 8);
         }
         return span;
     }
@@ -210,6 +234,7 @@ final class SteamPadSmoother {
     private void addKnot(int pad, long t, float x, float y, float pressure) {
         plan[pad].addLast(new Item(MOVE, t, x, y, pressure));
         knots[pad]++;
+        endStepNs[pad] = Long.MAX_VALUE;    // the path goes on: its end is no longer near
     }
 
     /** True while packets are due: something is planned, or a touched pad changed lately. */
@@ -274,13 +299,23 @@ final class SteamPadSmoother {
         boolean late = gapNs >= LATE_NS;
         boolean resync = late && resyncStreak < MAX_RESYNCS;
         int moving = (hostDown[0] && knots[0] > 0 ? 1 : 0) + (hostDown[1] && knots[1] > 0 ? 1 : 0);
-        // With both pads moving each is served every other packet. (When this packet is to
-        // restore the timing the limit only decides whether a movement is due at all.)
-        long maxAdvanceNs = resync ? Long.MAX_VALUE / 8 : gapNs / CATCH_UP_DEN * CATCH_UP_NUM * Math.max(1, moving);
+        // With both pads moving each is served every other packet.
+        long turnNs = gapNs * Math.max(1, moving);
         for (int k = 0; k < 2; k++) {
             int pad = (lastPad + 1 + k) & 1;
             if (!hostDown[pad] || knots[pad] == 0) {
                 continue;
+            }
+            // The real time since this pad's previous packet, and a share of what playback is
+            // behind by; near the end of a path, no more than this step's share of what is
+            // left. (When this packet is to restore the timing, the limit only decides whether
+            // a movement is due at all.)
+            long behindNs = Math.max(0, nowNs - playNs[pad] - turnNs);
+            long maxAdvanceNs = Long.MAX_VALUE / 8;
+            if (!resync) {
+                maxAdvanceNs = turnNs + Math.min(turnNs, MAX_INTERVAL_NS)
+                        * Math.min(behindNs, CATCH_UP_MAX_LAG_NS) / CATCH_UP_TAU_NS;
+                maxAdvanceNs = Math.min(maxAdvanceNs, endStepNs[pad]);
             }
             long target = Math.min(nowNs, playNs[pad] + maxAdvanceNs);
             if (target <= playNs[pad]) {
@@ -304,6 +339,9 @@ final class SteamPadSmoother {
             sentX[pad] = evalX;
             sentY[pad] = evalY;
             sentPressure[pad] = evalPressure;
+            statSteps++;
+            statBehindNs += behindNs;
+            statWorstBehindNs = Math.max(statWorstBehindNs, behindNs);
             return sent(nowNs, new Event(pad, MOVE, evalX, evalY, evalPressure, false), false);
         }
         // Nothing moved. Keep the host from repeating on its own while packets are flowing.
@@ -365,24 +403,36 @@ final class SteamPadSmoother {
     }
 
     private Event sent(long nowNs, Event event, boolean resync) {
-        // Keep the slots where they were while this one was served on time; after a delay they
-        // restart here, so the next packet is a full slot behind this one.
-        boolean onTime = anyPacket && nowNs - slotNs < SLOT_NS / 2;
+        // Keep the slots where they were while this one was served on time; after a delay, and
+        // behind a packet that restores the timing, they restart here, so the next packet is a
+        // full slot behind this one. (Up to 20.6.3 a packet that restored the timing less than
+        // half a slot late kept the old slots, and the movement resumed as little as 1.3 ms
+        // behind it: a short time for the host to measure a step over.)
+        boolean onTime = anyPacket && !resync && nowNs - slotNs < SLOT_NS / 2;
         long nextNs = onTime ? slotNs + SLOT_NS : nowNs + SLOT_NS;
         // A packet that left on time ends a run of late ones.
         resyncStreak = resync ? resyncStreak + 1 : onTime ? 0 : resyncStreak;
         // Near the end of a path the slots are spread so that one falls on the end. Otherwise the
         // last step would be whatever was left, sent a full slot after the one before it: the
         // last report before a release would read anything from nothing to the finger's speed.
+        // The path left is measured from where playback is, not from the clock: playback that
+        // is a little behind (see CATCH_UP_TAU_NS) ends its path in whole steps as well. The
+        // same is planned behind a packet that restores the timing, a full slot behind it:
+        // without that, the step after it took a slot's worth and could leave a sliver as the
+        // last step of the path.
         int moving = hostDown[0] && knots[0] > 0 ? (hostDown[1] && knots[1] > 0 ? -1 : 0)
                 : hostDown[1] && knots[1] > 0 ? 1 : -1;
-        if (moving >= 0 && playNs[moving] == nowNs) {
-            long remainingNs = endT[moving] - nowNs;
+        endStepNs[0] = endStepNs[1] = Long.MAX_VALUE;
+        if (moving >= 0) {
+            long remainingNs = endT[moving] - playNs[moving];
             if (remainingNs > 0 && remainingNs < END_TWO_NS) {
                 // One more packet for up to 1.15 slots of path, two for up to 2.15: the gaps stay
-                // between 0.575 and 1.15 slots, clear of LATE_NS and of the packet behind.
+                // between 0.575 and 1.15 slots, clear of LATE_NS and of the packet behind. Each
+                // of them carries its share of the path and no more, also while playback is
+                // being caught up.
                 long packets = remainingNs < END_ONE_NS ? 1 : 2;
-                nextNs = nowNs + Math.max(remainingNs / packets, SLOT_NS / 2);
+                endStepNs[moving] = remainingNs - remainingNs / 2 * (packets - 1);
+                nextNs = nowNs + Math.max(remainingNs / packets, resync ? SLOT_NS : SLOT_NS / 2);
             }
         }
         slotNs = nextNs;
@@ -398,7 +448,8 @@ final class SteamPadSmoother {
     }
 
     void resetStats() {
-        statRepeats = statResyncs = 0;
+        statRepeats = statResyncs = statSteps = 0;
+        statBehindNs = statWorstBehindNs = 0;
     }
 
     /**

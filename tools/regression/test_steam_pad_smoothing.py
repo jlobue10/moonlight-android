@@ -51,14 +51,14 @@ public class PadSmoothingRegression {
  static final class Host {
   static final long REPEAT=4300*US;
   long last=-1;final boolean[] down=new boolean[2];final float[] x=new float[2];
-  final List<Double> speeds=new ArrayList<>();
+  final List<Double> speeds=new ArrayList<>();final List<Long> speedAt=new ArrayList<>();
   double peak,slowest=Double.MAX_VALUE,path;int repeats,repeatsWhileDown,inputs;
   void idle(long until){while(last>=0&&until-last>REPEAT){last+=REPEAT;repeats++;if(down[0]||down[1])repeatsWhileDown++;}}
   void packet(long at,SteamPadSmoother.Event e){
    idle(at);
    if(e.type==SteamPadSmoother.MOVE&&down[e.pad]&&e.x!=x[e.pad]){
     double travel=Math.abs(e.x-x[e.pad]),speed=travel/((at-last)/1e9);
-    speeds.add(speed);peak=Math.max(peak,speed);slowest=Math.min(slowest,speed);path+=travel;
+    speeds.add(speed);speedAt.add(at);peak=Math.max(peak,speed);slowest=Math.min(slowest,speed);path+=travel;
    }
    if(e.type!=SteamPadSmoother.UP)x[e.pad]=e.x;
    down[e.pad]=e.type!=SteamPadSmoother.UP;
@@ -71,7 +71,7 @@ public class PadSmoothingRegression {
  static final class Out { final long at; final SteamPadSmoother.Event e; Out(long at,SteamPadSmoother.Event e){this.at=at;this.e=e;} }
  static final class Sim {
   final SteamPadSmoother s=new SteamPadSmoother();final Host host=new Host();final List<Out> out=new ArrayList<>();
-  long t,interval=15*MS,pending=-1;boolean stuck,inputQueued;
+  long t,interval=15*MS,pending=-1,lateAt=-1;boolean stuck,inputQueued;
   /** How late the worker wakes for a slot. */
   java.util.function.LongSupplier late=()->0L;
   void poll(){
@@ -84,7 +84,7 @@ public class PadSmoothingRegression {
   void run(long until){
    for(int guard=0;;guard++){
     long wake=pending;
-    if(wake<0){long next=s.nextPollNs(t);if(next==Long.MAX_VALUE)break;wake=Math.max(next,t)+late.getAsLong();}
+    if(wake<0){long next=s.nextPollNs(t);if(next==Long.MAX_VALUE)break;long by=late.getAsLong();wake=Math.max(next,t)+by;if(by>0)lateAt=wake;}
     if(wake>until){pending=wake;break;}
     pending=-1;
     if(guard>1_000_000){stuck=true;break;}
@@ -110,7 +110,7 @@ public class PadSmoothingRegression {
         "a sample's change is played back over the link's interval");
   check(SteamPadSmoother.playbackNs(0,0)==15*MS&&SteamPadSmoother.playbackNs(500*MS,0)==40*MS&&SteamPadSmoother.playbackNs(2*SLOT-1,0)==0,
         "an unmeasured interval counts as 15 ms, a stall is capped at 40 ms, and under two slots there is nothing to divide");
-  boolean shrinks=SteamPadSmoother.playbackNs(15*MS,15*MS/4)==15*MS&&SteamPadSmoother.playbackNs(15*MS,15*MS)==12187500&&SteamPadSmoother.playbackNs(15*MS,31*MS)==3750000;
+  boolean shrinks=SteamPadSmoother.playbackNs(15*MS,15*MS/4)==15*MS&&SteamPadSmoother.playbackNs(15*MS,15*MS)==13593750&&SteamPadSmoother.playbackNs(15*MS,31*MS)==3750000;
   long before=Long.MAX_VALUE;for(long ahead=0;ahead<=60*MS;ahead+=MS/2){long d=SteamPadSmoother.playbackNs(15*MS,ahead);shrinks&=d<=before&&d>=15*MS/4;before=d;}
   check(shrinks,"a path that already reaches too far ahead is played faster, by degrees and never below a quarter of the interval");
 
@@ -143,6 +143,17 @@ public class PadSmoothingRegression {
   int restRepeats=0;for(Out o:a.out)if(o.e.repeat&&o.at<=15*MS)restRepeats++;
   check(restRepeats==4&&a.out.get(1).e.repeat&&a.out.get(1).at==LATE&&a.out.get(2).at==2*LATE,"a touched pad at rest is repeated every 3.3 ms, ahead of the host's own repeat ("+restRepeats+" before the first movement)");
 
+  // Samples that arrive when the path is about to end or just has (every other one 0.7 ms
+  // before its end, at a 14 ms link): the end that was being planned is no longer the end.
+  Sim pre=new Sim();pre.interval=14*MS;final double V14=0.05/0.014;
+  pre.sample(0,1,true,0.10f);pre.sample(14*MS,1,true,0.15f);
+  for(int i=2;i<=12;i++)pre.sample(i*14*MS-(i%2)*700*US,1,true,0.10f+i*0.05f);
+  pre.sample(13*14*MS,1,false,0);pre.run(400*MS);
+  double earlySlowest=Double.MAX_VALUE,earlyFastest=0;
+  for(int i=1;i<pre.host.speeds.size();i++){earlySlowest=Math.min(earlySlowest,pre.host.speeds.get(i));earlyFastest=Math.max(earlyFastest,pre.host.speeds.get(i));}
+  check(!pre.stuck&&earlySlowest>=V14*0.97&&earlyFastest<=V14*1.03&&near(pre.host.path,0.60,1e-5)&&pre.host.repeatsWhileDown==0,
+        "samples that arrive just before the path ends: every report still reads the finger's speed ("+String.format(Locale.ROOT,"%.3f to %.3f",earlySlowest/V14,earlyFastest/V14)+" of it)");
+
   // The worker wakes up to 0.9 ms late, the samples arrive up to 1 ms early or late, the speed varies.
   Sim j=new Sim();final Random rnd=new Random(20261201);
   j.late=()->rnd.nextInt(900)*US;
@@ -155,7 +166,7 @@ public class PadSmoothingRegression {
   }
   j.sample(at+15*MS,1,false,0);j.run(at+300*MS);
   m=j.steps(1);
-  check(!j.stuck&&j.host.peak<=fastest*1.26,"a late worker and uneven samples: no report reads more than 1.25 times the fastest stretch of the swipe ("+String.format(Locale.ROOT,"%.2f",j.host.peak/fastest)+")");
+  check(!j.stuck&&j.host.peak<=fastest*1.10,"a late worker and uneven samples: no report reads more than 1.1 times the fastest stretch of the swipe ("+String.format(Locale.ROOT,"%.2f",j.host.peak/fastest)+")");
   check(j.host.repeatsWhileDown==0,"and the host still never repeats on its own");
   check(m.get(m.size()-1).e.x==x&&near(j.host.path,total,1e-4)&&j.out.get(j.out.size()-1).e.type==UP,"the swipe ends on its last sample and is followed by the release");
 
@@ -167,7 +178,7 @@ public class PadSmoothingRegression {
   int stall=-1;for(int i=1;i<h.out.size();i++)if(h.out.get(i).at-h.out.get(i-1).at>10*MS)stall=i;
   check(stall>0&&h.out.get(stall).e.repeat&&h.s.statResyncs==1&&!h.out.get(stall+1).e.repeat&&h.out.get(stall+1).at-h.out.get(stall).at==SLOT,
         "after a stall the first packet moves nothing and the movement resumes one slot behind it");
-  check(h.host.repeatsWhileDown>=2&&h.host.peak<=V*1.26,"the host repeated during the stall, and what was missed is caught up at 1.25 times the pace, not in one step ("+String.format(Locale.ROOT,"%.2f",h.host.peak/V)+")");
+  check(h.host.repeatsWhileDown>=2&&h.host.peak>V*1.10&&h.host.peak<=V*1.20,"the host repeated during the stall, and what was missed is taken back by degrees, not in one step ("+String.format(Locale.ROOT,"%.2f",h.host.peak/V)+" times the finger's speed at most)");
   m=h.steps(1);
   check(m.get(m.size()-1).e.x==0.10f+6*0.05f&&near(h.host.path,0.30,1e-5)&&h.out.get(h.out.size()-1).e.type==UP,"and the pad still arrives on the last sample before the release");
 
@@ -180,6 +191,56 @@ public class PadSmoothingRegression {
   Out release=d.out.get(d.out.size()-1);
   check(!d.stuck&&!m.isEmpty()&&m.get(m.size()-1).e.x==0.10f+6*0.05f&&release.e.type==UP&&release.at<=135*MS&&d.s.statResyncs==SteamPadSmoother.MAX_RESYNCS,
         "a worker that is late every time gives up restoring the timing and keeps the pad following (released "+(release.at-105*MS)/1e6+" ms after the lift)");
+
+  // One wake-up 1.5 ms late in the middle of a swipe: what the tester's tablet did for 2 % of its slots.
+  Sim lw=new Sim();final int[] oWakes={0};
+  lw.late=()->++oWakes[0]==20?1500*US:0L;
+  lw.sample(0,1,true,0.10f);for(int i=1;i<=20;i++)lw.sample(i*15*MS,1,true,0.10f+i*0.05f);
+  lw.sample(315*MS,1,false,0);lw.run(600*MS);
+  check(lw.s.statResyncs==1&&lw.host.repeatsWhileDown==0,"one late wake-up costs one packet without movement, and the host still does not repeat on its own");
+  check(lw.host.peak>V*1.02&&lw.host.peak<=V*1.08,"the 4 ms it cost are taken back at no more than 1.08 times the finger's speed ("+String.format(Locale.ROOT,"%.3f",lw.host.peak/V)+"; 1.25 times up to 20.6.3)");
+  check(lw.s.statWorstBehindNs>=3*MS&&lw.s.statWorstBehindNs<=5*MS&&lw.s.statSteps==lw.steps(1).size(),"the planner reports how far playback was behind ("+lw.s.statWorstBehindNs/1e6+" ms at worst)");
+  Out oUp=lw.out.get(lw.out.size()-1);m=lw.steps(1);
+  check(oUp.e.type==UP&&oUp.at<=315*MS+SLOT+MS/2&&m.get(m.size()-1).e.x==0.10f+20*0.05f&&near(lw.host.path,1.0,1e-5),"and are gone by the end of the swipe (released "+(oUp.at-315*MS)/1e6+" ms after the lift)");
+  check(a.s.statWorstBehindNs==0&&a.s.statSteps==a.steps(1).size(),"a worker that is on time is never behind");
+
+  // A late wake-up (0.9 to 2.4 ms) at any point of the last 60 ms before the lift, at links of
+  // 13, 14 and 15 ms (so the end of the path falls anywhere between two slots): playback is
+  // still behind when the path ends, and it must end in whole steps all the same.
+  double slowestEnd=Double.MAX_VALUE,slowestEarly=Double.MAX_VALUE,fastestEnd=0;long latestRelease=0,soonestResume=Long.MAX_VALUE;boolean ended=true;int resumes=0;
+  for(long link=13*MS;link<=15*MS;link+=MS)for(int k=30;k<=62;k++)for(long lateBy=900*US;lateBy<=2400*US;lateBy+=100*US){
+   Sim e9=new Sim();final int[] w9={0};final int lateAt=k;final long lateNs=lateBy;final double v9=0.05/(link/1e9);
+   e9.interval=link;e9.late=()->++w9[0]==lateAt?lateNs:0L;
+   e9.sample(0,1,true,0.10f);for(int i=1;i<=8;i++)e9.sample(i*link,1,true,0.10f+i*0.05f);
+   e9.sample(9*link,1,false,0);e9.run(400*MS);
+   List<Double> sp=e9.host.speeds;Out up9=e9.out.get(e9.out.size()-1);List<Out> m9=e9.steps(1);
+   ended&=up9.e.type==UP&&m9.get(m9.size()-1).e.x==0.10f+8*0.05f&&e9.s.statResyncs<=1;
+   // (The packet that was itself late is left out: when it is the last of a path it has only
+   // the travel that was left to carry, over a longer time. Nothing can be done about that one.)
+   boolean early=e9.lateAt<m9.get(m9.size()-1).at-10*MS;
+   for(int i=Math.max(1,sp.size()-3);i<sp.size();i++)if(e9.host.speedAt.get(i)!=e9.lateAt){
+    slowestEnd=Math.min(slowestEnd,sp.get(i)/v9);fastestEnd=Math.max(fastestEnd,sp.get(i)/v9);
+    if(early)slowestEarly=Math.min(slowestEarly,sp.get(i)/v9);
+   }
+   latestRelease=Math.max(latestRelease,up9.at-9*link);
+   for(int i=1;i+1<e9.out.size();i++){
+    Out p9=e9.out.get(i),n9=e9.out.get(i+1);
+    if(p9.e.repeat&&p9.at>link&&n9.e.type==MOVE&&!n9.e.repeat){soonestResume=Math.min(soonestResume,n9.at-p9.at);resumes++;}
+   }
+  }
+  check(ended&&slowestEarly>=0.95&&fastestEnd<=1.08,"a late wake-up 10 ms or more before the end of the path: the last three steps read the finger's speed ("+String.format(Locale.ROOT,"%.2f to %.2f",slowestEarly,fastestEnd)+" of it)");
+  check(slowestEnd>=0.5,"a late wake-up in the last 10 ms: the path still ends in steps of half the finger's speed or more, never in a sliver (slowest "+String.format(Locale.ROOT,"%.2f",slowestEnd)+"; 0.08 without planning the end behind the packet that moved nothing)");
+  check(latestRelease<=SLOT+7*MS,"and the release follows at most "+latestRelease/1e6+" ms after the lift");
+  check(resumes>=1200&&soonestResume>=SLOT,"wherever the late wake-up falls, also in the last slots of the path, the movement resumes a full slot behind the packet that moved nothing ("+resumes+" cases, soonest "+soonestResume/1e6+" ms)");
+
+  // A long stall: beyond 20 ms behind the pace is 1.25 times, so the pad cannot trail without bound.
+  Sim g=new Sim();final int[] gWakes={0};
+  g.late=()->++gWakes[0]==20?40*MS:0L;
+  g.sample(0,1,true,0.10f);for(int i=1;i<=14;i++)g.sample(i*15*MS,1,true,0.10f+i*0.05f);
+  g.sample(225*MS,1,false,0);g.run(600*MS);
+  m=g.steps(1);
+  check(g.host.peak>V*1.20&&g.host.peak<=V*1.26&&m.get(m.size()-1).e.x==0.10f+14*0.05f&&g.out.get(g.out.size()-1).e.type==UP,
+        "a 40 ms stall is taken back at 1.25 times the pace, never faster ("+String.format(Locale.ROOT,"%.2f",g.host.peak/V)+")");
 
   // Rest, then move again.
   Sim r=new Sim();
@@ -209,7 +270,7 @@ public class PadSmoothingRegression {
   for(int i=5;i<=12;i++)u.sample(i*15*MS,1,true,0.10f+i*0.05f);
   u.sample(195*MS,1,false,0);u.run(400*MS);
   m=u.steps(1);
-  check(u.host.peak<=V*1.26&&u.host.repeatsWhileDown==0&&m.get(m.size()-1).e.x==0.10f+12*0.05f&&near(u.host.path,0.60,1e-5),
+  check(u.host.peak<=V*1.12&&u.host.repeatsWhileDown==0&&m.get(m.size()-1).e.x==0.10f+12*0.05f&&near(u.host.path,0.60,1e-5),
         "two samples delivered together are played one after the other, the delay is taken back by degrees ("+String.format(Locale.ROOT,"%.2f",u.host.peak/V)+" times the finger's speed at most)");
 
   // Buttons and sticks changing on every sample while the pad moves.
@@ -232,9 +293,9 @@ public class PadSmoothingRegression {
   for(int i=1;i<=60;i++){at=i*5*MS;x=i*0.01f;f.sample(at,0,true,x);}
   long drained=-1;
   for(long t=at;t<=at+100*MS&&drained<0;t+=MS/2){f.run(t);List<Out> fs=f.steps(0);if(!fs.isEmpty()&&fs.get(fs.size()-1).e.x==x)drained=t;}
-  check(drained>=0&&drained-at<=38*MS,"a backlog is bounded: the path ends within two and a half intervals of the last sample ("+(drained-at)/1e6+" ms)");
+  check(drained>=0&&drained-at<=45*MS,"a backlog is bounded: the path ends within three intervals of the last sample ("+(drained-at)/1e6+" ms)");
   boolean forward=true;float px=-1;for(Out o:f.out){if(o.e.type!=UP){forward&=o.e.x>=px;px=o.e.x;}}
-  check(forward&&f.host.peak<=2.0*1.7,"and it is played forwards only, at no more than 1.7 times the finger's speed ("+String.format(Locale.ROOT,"%.2f",f.host.peak/2.0)+")");
+  check(forward&&f.host.peak<=2.0*1.5,"and it is played forwards only, at no more than 1.5 times the finger's speed ("+String.format(Locale.ROOT,"%.2f",f.host.peak/2.0)+")");
 
   // An unchanged sample plans nothing; a pressure change alone is played back like a movement.
   SteamPadSmoother s=new SteamPadSmoother();
@@ -443,8 +504,8 @@ public class PadSmoothingRegression {
   try{java.lang.reflect.Field due=SteamControllerInput.class.getDeclaredField("padLogDueMs");due.setAccessible(true);due.setLong(g,1);}
   catch(ReflectiveOperationException e){throw new AssertionError(e);}
   g.state(false,0);
-  boolean named=false;synchronized(com.limelight.LimeLog.lines){for(String line:com.limelight.LimeLog.lines)named|=line.contains("pads over")&&line.contains("pad pacing on: link interval")&&line.contains("one packet per 2.5 ms while a pad moves, steps sent left 0 right")&&line.contains("late wake-ups (worst");}
-  check(named,"the 10 s pad line reports the pacing, the measured interval, the steps sent and the worker's late wake-ups");
+  boolean named=false;synchronized(com.limelight.LimeLog.lines){for(String line:com.limelight.LimeLog.lines)named|=line.contains("pads over")&&line.contains("pad pacing on: link interval")&&line.contains("one packet per 2.5 ms while a pad moves, steps sent left 0 right")&&line.contains("late wake-ups (worst")&&line.contains("state reports late, longest gap")&&line.contains("playback behind");}
+  check(named,"the 10 s pad line reports the pacing, the measured interval and its late reports, the steps sent, the worker's late wake-ups and how far playback was behind");
  }
 
  public static void main(String[] args){
