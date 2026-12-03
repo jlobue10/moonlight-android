@@ -17,6 +17,11 @@
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include <vulkan/vulkan.h>
+// pyrowave.h (C API 1.0) names the queue priority enum as Vulkan 1.4 does. The NDK's headers
+// (1.3.275) have it under its extension name only; it is the same enum.
+#ifndef VK_VERSION_1_4
+typedef VkQueueGlobalPriorityKHR VkQueueGlobalPriority;
+#endif
 
 #include <pyrowave/pyrowave.h>
 

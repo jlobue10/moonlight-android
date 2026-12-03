@@ -1,4 +1,4 @@
-# Builds libpyrowave-shared.so (the PyroWave C API, 0.6.x) for Android from the
+# Builds libpyrowave-shared.so (the PyroWave C API, 1.0.x) for Android from the
 # vendored codec tree in ./pyrowave, invoked by the `buildPyroWave` Gradle task
 # with the NDK's CMake toolchain for each 64-bit ABI. The resulting library is
 # consumed by Android.mk as a prebuilt. Mirrors third-party/pyrowave/CMakeLists.txt

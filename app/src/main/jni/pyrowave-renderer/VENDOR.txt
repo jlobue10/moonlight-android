@@ -1,24 +1,45 @@
-PyroWave codec tree (pyrowave/), copied from Vibepollo's third-party/pyrowave/pyrowave,
-which is the output of its vendor-pyrowave.ps1 (pruned Granite subset the C API needs)
-with the patches in pyrowave-patches/ applied. Using the host's exact tree guarantees
-the bitstream matches: PyroWave carries no version field, the host advertises the
-commit as `a=x-ss-pyrowave.bitstream:186f0393`. The common-C negotiation guard
-requires that exact revision and a complete PyroWave media declaration. Missing,
-malformed, duplicate or mismatched revisions are logged and fall back to the
-existing AV1/HEVC/H.264 negotiation path, without invoking the PyroWave decoder.
+PyroWave codec tree (pyrowave/), copied from Vibepollo's third-party/pyrowave/pyrowave
+at Vibepollo 75d5eea65 (canary, 2026-12-02), which is the output of its
+vendor-pyrowave.ps1 (pruned Granite subset the C API needs) with its patches/v1 series
+applied. Line endings are LF here; the content is otherwise the host's.
 
-pyrowave:        186f0393b77f7755953b5ecde994bb1cec2e4155 (https://github.com/Themaister/pyrowave, MIT)
-Granite:         b6cffd5ce81f540f0855e6778428483e14763d9b (https://github.com/Themaister/Granite, MIT)
+pyrowave:        a32b05e03d70826b19d4d11ff74fe166ed74371b (https://github.com/Themaister/pyrowave, MIT)
+Granite:         53090429539bf3404250d18fe58db971f0907c04 (https://github.com/Themaister/Granite, MIT)
 volk:            47cddf7ed97b94118a08aacb548a411188e016cc (MIT)
 vulkan-headers:  6802bb4733b63ed5efd3adb308a6c885ef180ea1 (Apache-2.0)
-Patches (Vibepollo): 0001-encoder-buffer-pool, 0002-payload-data-444-sizing,
-                     0003-decoder-reject-short-block (no bitstream changes).
+Patches (Vibepollo, copies in pyrowave-patches/v1): 01-native-integration,
+                 02-shader-sources, 03-embedded-shaders. They touch the encoder's rate
+                 allocation shaders, its 4:4:4 payload buffer size, the decoder's
+                 short-block check and Granite's external memory import. The host keeps
+                 its bitstream identifier with them (see below).
+
+This revision is the codec's frozen bitstream v1 (bitstream/bitstream.md: "frozen on
+2026-10-03 ... has remained unchanged since"). The tree vendored before it was pyrowave
+186f0393 with Granite b6cffd5c, and it produced and read the same bitstream. That is
+why the host still advertises `a=x-ss-pyrowave.bitstream:186f0393` and
+LI_PYROWAVE_BITSTREAM_ID in common-C still requires it: the value is now a compatibility
+identifier for this bitstream, no longer the commit of the tree. The common-C negotiation
+guard requires that exact value and a complete PyroWave media declaration. Missing,
+malformed, duplicate or mismatched values are logged and fall back to the existing
+AV1/HEVC/H.264 negotiation path, without invoking the PyroWave decoder.
+
+What the v1 tree changes for this client (it only decodes):
+- shaders/idwt.frag, the inverse wavelet transform of the fragment decode path that the
+  renderer uses where the codec prefers it (mobile GPUs): the edge handling of the chroma
+  planes was behind `#if INPUT_SAMPLES > 1`, a name that is never defined, so it was not
+  compiled in; it is `INPUT_PLANES` now. The left and top edge test covers the first two
+  output samples instead of the first.
+- shaders/wavelet_dequant.comp: on a GPU whose subgroups are narrower than 16 the byte
+  offsets of a block's planes came from a subgroup scan that did not cover all 16; such
+  GPUs now add them up through shared memory.
+- C API 1.0 (was 0.6). The renderer uses none of the calls that were renamed (the encoder's).
 
 The Android renderer (pyrowave_renderer.cpp, shaders/, shaders_spv.h) and
 PyroWaveDecoderRenderer.java come from joemossjr16/artemis-android-pyrowave
 (branch pyrowave, GPL-3.0 like this app), adapted here.
 
-To move to a newer codec revision: re-vendor from the matching host tree, update
-LI_PYROWAVE_BITSTREAM_ID in common-C and this record, and test both peers together.
-During a staggered update, mismatched peers use a conventional codec. Keep the
-SDP revision and decoder bytes in lockstep; changing only the guard is unsafe.
+To move to a newer codec revision: re-vendor from the matching host tree and test both
+peers together. If the host changes `a=x-ss-pyrowave.bitstream`, the bitstream changed:
+update LI_PYROWAVE_BITSTREAM_ID in common-C with the decoder in the same release. During a
+staggered update, mismatched peers use a conventional codec. Changing only the guard is
+unsafe.
