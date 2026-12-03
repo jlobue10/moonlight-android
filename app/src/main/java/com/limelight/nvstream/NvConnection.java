@@ -277,7 +277,7 @@ public class NvConnection {
     }
     
     // PyroWave is intra-only: its bitrate follows the negotiated resolution and frame rate at a
-    // target quality (bits per pixel) instead of the user's bitrate slider, optionally capped.
+    // target quality instead of the user's bitrate slider, optionally capped. See PyroWaveBitrate.
     private int getNegotiatedBitrate() {
         StreamConfiguration config = context.streamConfig;
         int formats = config.getSupportedVideoFormats();
@@ -301,21 +301,39 @@ public class NvConnection {
             use444 = (formats & MoonBridge.VIDEO_FORMAT_PYROWAVE_444) != 0 && server444;
             use10Bit = false;
         }
-        double bpp = Math.max(0.25, Math.min(4.0, config.getPyroWaveBppX100() / 100.0));
-        if (use444) bpp *= 1.625;
-        if (use10Bit) bpp *= 1.25;   // the extra precision costs about a quarter more at equal quality
         int fps = config.getRefreshRate();
         if (fps > 1000) {
             fps = Math.round(fps / 1000.0f);
         }
-        double kbps = (double) context.negotiatedWidth * context.negotiatedHeight *
-                Math.max(fps, 1) * bpp / 1000.0;
-        if (config.getPyroWaveMaxMbps() > 0) {
-            kbps = Math.min(kbps, config.getPyroWaveMaxMbps() * 1000.0);
-        }
-        // Vibepollo rejects an ANNOUNCE above 800000 kbps outright (no fallback); common-c caps
-        // the advertised value as well, this keeps the local budget honest.
-        return (int) Math.max(500.0, Math.min(800_000.0, kbps));
+        fps = Math.max(fps, 1);
+        // The picture's bitrate at the chosen quality, and the total that leaves the host that
+        // much once it has taken audio, headers and parity out of it. Vibepollo rejects an
+        // ANNOUNCE above 800000 kbps outright (no fallback); common-c caps the advertised value
+        // as well, the limit in PyroWaveBitrate keeps the local budget honest.
+        int packetSize = context.negotiatedPacketSize > 0 ?
+                context.negotiatedPacketSize : config.getMaxPacketSize();
+        int imageKbps = PyroWaveBitrate.imageKbps(context.negotiatedWidth, context.negotiatedHeight,
+                fps, use444, use10Bit, config.getPyroWaveQualityPercent());
+        int totalKbps = PyroWaveBitrate.requestKbps(context.negotiatedWidth, context.negotiatedHeight,
+                fps, use444, use10Bit, config.getPyroWaveQualityPercent(), config.getPyroWaveMaxMbps(),
+                packetSize, context.pyroWaveCriticalFecPercent, context.pyroWaveMinParityShards);
+        int leftKbps = PyroWaveBitrate.imageKbpsOfTotal(totalKbps, fps, packetSize,
+                context.pyroWaveCriticalFecPercent, context.pyroWaveMinParityShards);
+        LimeLog.info(String.format(java.util.Locale.US,
+                "PyroWave bitrate: %dx%d at %d fps, %s%s, quality %d %%: picture target %.0f Mbps, " +
+                        "asking the host for %.0f Mbps in total (packets of %d bytes, critical parity %s, " +
+                        "cap %s), which leaves the picture %.0f Mbps (%.1f dB on the author's scale)",
+                context.negotiatedWidth, context.negotiatedHeight, fps, use444 ? "4:4:4" : "4:2:0",
+                use10Bit ? " HDR10" : "", config.getPyroWaveQualityPercent(), imageKbps / 1000.0,
+                totalKbps / 1000.0, packetSize,
+                context.pyroWaveCriticalFecPercent >= 0 ?
+                        context.pyroWaveCriticalFecPercent + " %" :
+                        PyroWaveBitrate.DEFAULT_CRITICAL_FEC_PERCENT + " % assumed",
+                config.getPyroWaveMaxMbps() > 0 ? config.getPyroWaveMaxMbps() + " Mbps" : "none",
+                leftKbps / 1000.0,
+                PyroWaveBitrate.qualityDb(context.negotiatedWidth, context.negotiatedHeight, fps,
+                        use444, use10Bit, leftKbps)));
+        return totalKbps;
     }
 
     // Mirror RTSP's codec priority using the advertised capabilities. A matching
@@ -378,6 +396,8 @@ public class NvConnection {
         }
 
         context.serverCodecModeSupport = (int)h.getServerCodecModeSupport(serverInfo);
+        context.pyroWaveCriticalFecPercent = h.getOptionalByte(serverInfo, "PyroWaveCriticalFecPercentage");
+        context.pyroWaveMinParityShards = h.getOptionalByte(serverInfo, "PyroWaveMinParityShards");
 
         // The launch flag changes the host display; request HDR only for the codec
         // that wins negotiation, not merely any mutually supported 10-bit codec.

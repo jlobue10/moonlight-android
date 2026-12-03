@@ -27,10 +27,17 @@ link in the same room. The host side is Vibepollo 2.0.0 and newer (never auto-se
   pace hints are a later step. `LiSetVideoReassemblyDeadlineCallback` and the PCM haptics callback
   are left unset.
 - **Codec library:** `app/src/main/jni/pyrowave-renderer/pyrowave` is the host's exact vendored
-  tree (pyrowave 186f0393 + Vibepollo's three non-bitstream patches, see `VENDOR.txt`), built by
-  the `buildPyroWave` Gradle task with the NDK's CMake toolchain into `libpyrowave-shared.so`
-  (C API 0.6) for arm64-v8a and x86_64. The bitstream has no version field, so host and client
-  must stay on the same commit; the host advertises it as `a=x-ss-pyrowave.bitstream:186f0393`.
+  tree (pyrowave a32b05e0, the codec's frozen bitstream v1, + Vibepollo's `patches/v1` series,
+  see `VENDOR.txt`), built by the `buildPyroWave` Gradle task with the NDK's CMake toolchain into
+  `libpyrowave-shared.so` (C API 1.0) for arm64-v8a and x86_64. The bitstream has no version
+  field; the host advertises `a=x-ss-pyrowave.bitstream:186f0393`, which was the commit of the
+  tree vendored first and is kept as the identifier of this bitstream, and the client requires
+  that value. Up to 20.6.4 the tree was that first one (186f0393). It reads the same bitstream;
+  the v1 tree corrects the edge handling of the fragment decode path (the one used on Adreno and
+  Mali) and the dequantiser on GPUs with subgroups narrower than 16. Checked on a desktop GPU
+  with the compute decode path: frames encoded by either tree (1080p and 720p and 4K 4:2:0,
+  1922x1082 4:4:4) decode to byte-identical pictures with either tree's decoder. The fragment path
+  and a narrow-subgroup GPU need a device; nothing here exercises them.
 - **Renderer:** `pyrowave_renderer.cpp` (from joemossjr16/artemis-android-pyrowave) loads
   libvulkan at runtime, probes for a Vulkan 1.3 device with the needed features, decodes with
   the codec's compute path (fragment path on Adreno) and presents through a swapchain created
@@ -49,11 +56,46 @@ link in the same room. The host side is Vibepollo 2.0.0 and newer (never auto-se
 - **Java:** `PyroWaveDecoderRenderer` plus a branch in `MediaCodecDecoderRenderer.setup()`:
   when the negotiated format is PyroWave the MediaCodec path is bypassed and frames are decoded
   and presented synchronously on the submitting thread. Direct submit is disabled while PyroWave
-  is offered so the receive thread only drains the socket. Bitrate follows resolution × fps ×
-  a bits-per-pixel target (default 1.6 bpp, cap optional) instead of the slider.
+  is offered so the receive thread only drains the socket. Bitrate follows the resolution and
+  frame rate at a quality target instead of the slider (see "Bitrate" below).
 - **Settings (Video):** "Use PyroWave on fast local networks", "PyroWave 4:4:4", "PyroWave
-  quality" (bpp) and "PyroWave bitrate cap". With "Enable HDR" on, the 10-bit profiles are offered
-  too (see "HDR10" below). The main bitrate slider now reaches 800 Mbps.
+  quality" (percent of the recommended picture bitrate) and "PyroWave bitrate cap". With "Enable
+  HDR" on, the 10-bit profiles are offered too (see "HDR10" below). The main bitrate slider now
+  reaches 800 Mbps.
+
+## Bitrate
+PyroWave has no motion prediction, so what a picture needs depends on its size and the frame rate
+alone. The codec's author measured it
+([objective-bitrate-evaluation.md](https://github.com/Themaister/pyrowave/blob/master/eval-results/objective-bitrate-evaluation.md)):
+the bitrate at which the picture reaches a quality level in PSNR-HVS-M-H dB, seen from twice the
+screen's height. 35 dB is his "good quality", and his allowance for HDR10 is 1.2 times.
+
+That is the bitrate of the encoded picture alone. What a client sends to the host
+(`x-ml-video.configuredBitrateKbps`) is the whole stream: the host takes audio and control
+(3.6 Mbps), 150 bytes of headers per 1392-byte packet and the parity packets on the coarsest
+wavelet level (20 % by default, 43 packets a frame at most) out of it before it encodes.
+`PyroWaveBitrate` therefore asks for the total that leaves the picture its target, by the rules of
+Vibepollo's `src/pyrowave_bandwidth.h`, with the host's parity settings from its server
+information (`PyroWaveCriticalFecPercentage`, `PyroWaveMinParityShards`) where it states them. The
+"PyroWave quality" setting is a percentage of the picture target (100 by default, 25 to 400); the
+cap limits the total.
+
+| Mode | Picture target | Asked of the host | Up to 20.6.4: asked | of which the picture got |
+|---|---:|---:|---:|---:|
+| 720p60 4:2:0 SDR | 140 Mbps | 195 Mbps | 88 Mbps | 63 Mbps (26.8 dB) |
+| 1080p60 4:2:0 SDR | 225 Mbps | 285 Mbps | 199 Mbps | 147 Mbps (30.7 dB) |
+| 1080p120 4:2:0 SDR | 445 Mbps | 565 Mbps | 398 Mbps | 299 Mbps (30.8 dB) |
+| 1440p60 4:2:0 SDR | 290 Mbps | 360 Mbps | 354 Mbps | 287 Mbps (34.9 dB) |
+| 4K60 4:2:0 SDR | 295 Mbps | 365 Mbps | 796 Mbps | 685 Mbps (43.4 dB) |
+
+Up to 20.6.4 the client asked for a flat 1.6 bits per pixel (1.625 times that for 4:4:4, 1.25
+times for 10-bit) and sent it as the total. At 720p and 1080p the picture was left well below the
+author's target, and at 4K the request was more than twice what the target needs. The figures in
+the two right-hand columns are computed with the host's rules, not measured. The host accepts
+800 Mbps at most, so 4K120 4:4:4 HDR10 (910 Mbps by this rule) is held there.
+
+The log states the request once per stream: `PyroWave bitrate: 1920x1080 at 60 fps, 4:2:0, quality
+100 %: picture target 225 Mbps, asking the host for 285 Mbps in total (...)`.
 
 ## Packet loss
 With common-c `8880a83` a PyroWave frame is no longer dropped when parity cannot repair it:
@@ -96,7 +138,7 @@ but neither Vibepollo nor this client sets or reads them); everything comes from
 - **Offer:** with "Enable HDR" on, `Game` adds `VIDEO_FORMAT_PYROWAVE_HDR10` (and `_HDR10_444` with
   the 4:4:4 setting) whenever PyroWave is offered at all, even if the display reports no HDR10
   mode, because this renderer can tone-map. moonlight-common-c picks the best mutual profile
-  (10-bit 4:4:4, 10-bit, 4:4:4, 8-bit). `NvConnection` budgets 1.25x the bits per pixel for 10-bit.
+  (10-bit 4:4:4, 10-bit, 4:4:4, 8-bit). `NvConnection` budgets 1.2 times the picture bitrate for HDR10.
 - **Planes:** a 10-bit profile decodes into `R16_UNORM` planes (PyroWave writes any UNORM
   format); the host wrote normalized 10-bit code values, limited range (this client always asks
   for limited range), so the shader expands with 64/876 (luma) and 512/896 (chroma) on 1023.
@@ -128,8 +170,9 @@ tone-mapped (see "HDR10"); only the flat path can present PQ.
 
 ## Testing
 1. Host: Vibepollo 2.0.0+, wired Ethernet on the host side; optionally run its bandwidth probe.
-2. Client: Settings → Video → enable PyroWave; start at 720p60 with the default 1.6 bpp
-   (≈ 90 Mbps) and raise the quality until the link drops frames. 4:4:4 costs ~1.6×, 10-bit 1.25×.
+2. Client: Settings → Video → enable PyroWave; start at 720p60 with the default quality (the
+   client asks for 195 Mbps) and go up in resolution while the link holds. If frames drop, lower
+   "PyroWave quality" or set the cap. 4:4:4 costs about 1.2× at 1080p, HDR10 1.2×.
 4. HDR: enable HDR in the client with the host display in HDR. The stats overlay names the decoder
    "PyroWave 10-bit (Vulkan)", the host log says `PyroWave encoder session: ... 10-bit HDR`, and
    the stream log shows the swapchain colour space line and `HDR mode on: BT.2020 PQ`. Compare a

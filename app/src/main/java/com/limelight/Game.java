@@ -918,7 +918,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 .setApp(app)
                 .setEnableUltraLowLatency(prefConfig.enableUltraLowLatency)
                 .setBitrate(bitrateKbps)
-                .setPyroWaveQuality(prefConfig.pyroWaveBppX100, prefConfig.pyroWaveMaxMbps)
+                .setPyroWaveQuality(prefConfig.pyroWaveQualityPercent, prefConfig.pyroWaveMaxMbps)
                 .setEnableSops(prefConfig.enableSops)
                 .enableLocalAudioPlayback(prefConfig.playHostAudio)
                 .setMaxPacketSize(1392)

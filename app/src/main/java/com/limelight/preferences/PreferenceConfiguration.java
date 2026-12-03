@@ -86,7 +86,7 @@ public class PreferenceConfiguration {
     private static final String ENABLE_HDR_PREF_STRING = "checkbox_enable_hdr";
     private static final String ENABLE_PYROWAVE_PREF_STRING = "checkbox_enable_pyrowave";
     private static final String ENABLE_PYROWAVE_444_PREF_STRING = "checkbox_pyrowave_444";
-    private static final String PYROWAVE_BPP_X100_PREF_STRING = "seekbar_pyrowave_bpp_x100";
+    private static final String PYROWAVE_QUALITY_PERCENT_PREF_STRING = "seekbar_pyrowave_quality_percent";
     private static final String PYROWAVE_MAX_MBPS_PREF_STRING = "seekbar_pyrowave_max_mbps";
     private static final String ENABLE_PIP_PREF_STRING = "checkbox_enable_pip";
     private static final String ENABLE_PERF_OVERLAY_STRING = "checkbox_enable_perf_overlay";
@@ -317,7 +317,7 @@ public class PreferenceConfiguration {
     public boolean enableHdr;
     public boolean enablePyroWave;
     public boolean enablePyroWave444;
-    public int pyroWaveBppX100;
+    public int pyroWaveQualityPercent;
     public int pyroWaveMaxMbps;
     public boolean enablePip;
 
@@ -1047,7 +1047,7 @@ private static int getFramePacingValue(Context context) {
         config.enableHdr = prefs.getBoolean(ENABLE_HDR_PREF_STRING, DEFAULT_ENABLE_HDR) && !isShieldAtvFirmwareWithBrokenHdr();
         config.enablePyroWave = prefs.getBoolean(ENABLE_PYROWAVE_PREF_STRING, DEFAULT_ENABLE_PYROWAVE);
         config.enablePyroWave444 = prefs.getBoolean(ENABLE_PYROWAVE_444_PREF_STRING, false);
-        config.pyroWaveBppX100 = prefs.getInt(PYROWAVE_BPP_X100_PREF_STRING, 160);
+        config.pyroWaveQualityPercent = prefs.getInt(PYROWAVE_QUALITY_PERCENT_PREF_STRING, 100);
         config.pyroWaveMaxMbps = prefs.getInt(PYROWAVE_MAX_MBPS_PREF_STRING, 0);
         config.enablePip = prefs.getBoolean(ENABLE_PIP_PREF_STRING, DEFAULT_ENABLE_PIP);
         config.enablePerfOverlay = prefs.getBoolean(ENABLE_PERF_OVERLAY_STRING, DEFAULT_ENABLE_PERF_OVERLAY);

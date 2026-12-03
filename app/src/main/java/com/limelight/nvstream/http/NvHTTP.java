@@ -827,6 +827,26 @@ public class NvHTTP {
         }
     }
     
+    /**
+     * A whole number from 0 to 255 that a host may state in its server information, such as
+     * Vibepollo's PyroWaveCriticalFecPercentage and PyroWaveMinParityShards. -1 when the tag is
+     * missing or holds anything else.
+     */
+    public int getOptionalByte(String serverInfo, String tagname) {
+        try {
+            String str = getXmlString(serverInfo, tagname, false);
+            if (str != null) {
+                int value = Integer.parseInt(str.trim());
+                if (value >= 0 && value <= 255) {
+                    return value;
+                }
+            }
+        } catch (XmlPullParserException | IOException | NumberFormatException e) {
+            // An optional tag: the caller falls back to the host's defaults.
+        }
+        return -1;
+    }
+
     public String getGpuType(String serverInfo) throws XmlPullParserException, IOException {
         // ServerCodecModeSupport wasn't present on old GFE versions
         return getXmlString(serverInfo, "gputype", false);

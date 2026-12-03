@@ -71,6 +71,9 @@ boundaries. See each script for the exact boundary being replaced.
   sequence header or critical prefix skips the frame as loss rather than error,
   padding is stripped and malformed records are rejected as before. ASan/UBSan.
 - `test_pyrowave_state.py`: actual setup/HDR/cleanup methods; early HDR state.
+- `test_pyrowave_bitrate.py`: production PyroWaveBitrate class; the author's regression
+  against the vendored header, totals and picture shares against values from the
+  host client's own headers, the quality setting, the cap, the settings key.
 - `test_depth_download.py`: actual downloader, fake HTTP streams and real files;
   cancellation overlapping a retry cannot delete the retry's private file.
 - `test_xr_lifecycle.py`: actual presenter start/stop/failure methods; queued

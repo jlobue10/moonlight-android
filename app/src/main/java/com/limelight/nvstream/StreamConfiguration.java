@@ -18,7 +18,7 @@ public class StreamConfiguration {
     private int resolutionScaleFactor;
     private int clientRefreshRateX100;
     private int bitrate;
-    private int pyroWaveBppX100 = 160;
+    private int pyroWaveQualityPercent = 100;
     private int pyroWaveMaxMbps;
     private boolean sops;
     private boolean enableAdaptiveResolution;
@@ -78,8 +78,8 @@ public class StreamConfiguration {
             return this;
         }
         
-        public StreamConfiguration.Builder setPyroWaveQuality(int bppX100, int maxMbps) {
-            config.pyroWaveBppX100 = bppX100;
+        public StreamConfiguration.Builder setPyroWaveQuality(int qualityPercent, int maxMbps) {
+            config.pyroWaveQualityPercent = qualityPercent;
             config.pyroWaveMaxMbps = maxMbps;
             return this;
         }
@@ -211,7 +211,7 @@ public class StreamConfiguration {
         return bitrate;
     }
 
-    public int getPyroWaveBppX100() { return pyroWaveBppX100; }
+    public int getPyroWaveQualityPercent() { return pyroWaveQualityPercent; }
     public int getPyroWaveMaxMbps() { return pyroWaveMaxMbps; }
     
     public int getMaxPacketSize() {

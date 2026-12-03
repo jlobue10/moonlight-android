@@ -268,16 +268,16 @@
             android:title="@string/title_pyrowave_444"
             app:iconSpaceReserved="false" />
         <com.limelight.preferences.SeekBarPreference
-            android:defaultValue="160"
+            android:defaultValue="100"
             android:dependency="checkbox_enable_pyrowave"
-            android:dialogMessage="@string/summary_pyrowave_bpp"
-            android:key="seekbar_pyrowave_bpp_x100"
+            android:dialogMessage="@string/summary_pyrowave_quality"
+            android:key="seekbar_pyrowave_quality_percent"
             android:max="400"
-            android:summary="@string/summary_pyrowave_bpp"
-            android:text="@string/suffix_pyrowave_bpp"
-            android:title="@string/title_pyrowave_bpp"
-            seekbar:divisor="100"
+            android:summary="@string/summary_pyrowave_quality"
+            android:text="@string/suffix_pyrowave_quality"
+            android:title="@string/title_pyrowave_quality"
             seekbar:min="25"
+            seekbar:step="5"
             app:iconSpaceReserved="false" />
         <com.limelight.preferences.SeekBarPreference
             android:defaultValue="0"
