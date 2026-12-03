@@ -20,6 +20,9 @@ public class ConnectionContext {
     public String serverAppVersion;
     public String serverGfeVersion;
     public int serverCodecModeSupport;
+    // The host's parity settings for PyroWave from /serverinfo, -1 where it does not say
+    public int pyroWaveCriticalFecPercent = -1;
+    public int pyroWaveMinParityShards = -1;
 
     // This is the sessionUrl0 tag from /resume and /launch
     public String rtspSessionUrl;
