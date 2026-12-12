@@ -940,10 +940,17 @@ private static int getFramePacingValue(Context context) {
             config.audioConfiguration = MoonBridge.AUDIO_CONFIGURATION_STEREO;
         }
 
-        // Surround passthrough is only offered when this build packages the encoders
-        config.passthroughCodec = PassthroughEncoder.isAvailable() ?
-                PassthroughCodec.fromPrefValue(prefs.getString(PASSTHROUGH_FORMAT_PREF_STRING, DEFAULT_PASSTHROUGH_FORMAT)) :
-                null;
+        // Surround passthrough is only offered when this build packages the encoders.
+        // PassthroughEncoder.isAvailable() dlopens libmoonlight-ptenc.so, so only probe it when a
+        // passthrough format is actually configured: PCM/stereo users (the default, "off") never
+        // touch an encoder and must not pay that load on every stream start. When a format is
+        // configured but the build lacks the encoder, PassthroughOutput.open() returns null and
+        // AndroidAudioRenderer falls back to PCM, so gating on the conjunction below keeps the
+        // 7.1 -> 5.1 downmix decision further down correct without regressing it.
+        PassthroughCodec configuredPassthrough =
+                PassthroughCodec.fromPrefValue(prefs.getString(PASSTHROUGH_FORMAT_PREF_STRING, DEFAULT_PASSTHROUGH_FORMAT));
+        config.passthroughCodec = (configuredPassthrough != null && PassthroughEncoder.isAvailable())
+                ? configuredPassthrough : null;
         try {
             config.passthroughBufferFrames = Integer.parseInt(
                     prefs.getString(PASSTHROUGH_BUFFER_PREF_STRING, DEFAULT_PASSTHROUGH_BUFFER));
@@ -1079,7 +1086,10 @@ private static int getFramePacingValue(Context context) {
 
         config.enableKeyboardVibrate = prefs.getBoolean(CHECKBOX_ENABLE_KEYBOARD_VIBRATE,false);
         //兼容joycon手柄
-        config.enableJoyConFix = prefs.getBoolean("checkbox_joycon_fix",false);
+        // Key must match the CheckBoxPreference in preferences.xml (checkbox_enable_joyconfix);
+        // it previously read "checkbox_joycon_fix", a key nothing ever writes, so the setting
+        // was permanently false.
+        config.enableJoyConFix = prefs.getBoolean("checkbox_enable_joyconfix",false);
         //全键盘透明度
         config.oscKeyboardOpacity = prefs.getInt("seekbar_keyboard_axi_opacity",DEFAULT_OPACITY);
 

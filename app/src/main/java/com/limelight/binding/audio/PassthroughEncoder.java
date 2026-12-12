@@ -15,19 +15,26 @@ import com.limelight.LimeLog;
  */
 public class PassthroughEncoder implements PassthroughOutput.Encoder {
 
-    private static final boolean LIBRARY_LOADED;
+    // libmoonlight-ptenc.so is loaded lazily on first actual use — the first
+    // isAvailable()/isSupported()/create() call — NOT at class initialization. Game.java references
+    // PassthroughEncoder.FACTORY on every stream start, and stereo-PCM users never touch an encoder,
+    // so an eager static load made every stream pay for an FFmpeg dlopen it never uses.
+    private static volatile boolean libraryLoadAttempted;
+    private static volatile boolean libraryLoaded;
 
-    static {
-        boolean loaded;
+    private static synchronized void ensureLibraryLoaded() {
+        if (libraryLoadAttempted) {
+            return;
+        }
+        libraryLoadAttempted = true;
         try {
             System.loadLibrary("moonlight-ptenc");
-            loaded = true;
+            libraryLoaded = true;
         } catch (Throwable t) {
             // The library is only built when the FFmpeg prebuilts are present
             LimeLog.warning("Passthrough encoder library unavailable: " + t.getMessage());
-            loaded = false;
+            libraryLoaded = false;
         }
-        LIBRARY_LOADED = loaded;
     }
 
     /** The production encoder factory: the JNI encoders of this build. */
@@ -60,12 +67,14 @@ public class PassthroughEncoder implements PassthroughOutput.Encoder {
 
     /** @return true if libmoonlight-ptenc.so is packaged in this build */
     public static boolean isAvailable() {
-        return LIBRARY_LOADED;
+        ensureLibraryLoaded();
+        return libraryLoaded;
     }
 
     /** @return true if this build can encode the given codec */
     public static boolean isSupported(PassthroughCodec codec) {
-        return LIBRARY_LOADED && codec != null && nativeIsSupported(codec.id);
+        ensureLibraryLoaded();
+        return libraryLoaded && codec != null && nativeIsSupported(codec.id);
     }
 
     /**
@@ -77,7 +86,8 @@ public class PassthroughEncoder implements PassthroughOutput.Encoder {
      * @throws IllegalStateException if the encoder can't be created
      */
     public PassthroughEncoder(PassthroughCodec codec, int sampleRate, int channelCount, int bitrate, boolean iec61937) {
-        if (!LIBRARY_LOADED) {
+        ensureLibraryLoaded();
+        if (!libraryLoaded) {
             throw new IllegalStateException("Passthrough encoder library not available");
         }
 
