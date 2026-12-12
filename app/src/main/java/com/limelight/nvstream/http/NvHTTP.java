@@ -75,6 +75,11 @@ public class NvHTTP {
     // Upper bound on a clipboard payload fetched from the host
     private static final int MAX_CLIPBOARD_BYTES = 64 * 1024;
 
+    // Upper bound on a control-plane HTTP response (serverinfo, applist, launch, …). These are
+    // small XML documents; the cap stops a rogue or malfunctioning host from making us buffer an
+    // arbitrarily large body in memory (an OOM kill), the same way MAX_CLIPBOARD_BYTES does.
+    private static final int MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024;
+
     // Print URL and content to logcat on debug builds
     private static boolean verbose = BuildConfig.DEBUG;
 
@@ -574,10 +579,14 @@ public class NvHTTP {
     }
 
     private String openHttpConnectionToString(OkHttpClient client, HttpUrl baseUrl, String path, String query, RequestBody requestBody) throws IOException {
-        try {
-            ResponseBody resp = openHttpConnection(client, baseUrl, path, query, requestBody);
-            String respString = resp.string();
-            resp.close();
+        try (ResponseBody resp = openHttpConnection(client, baseUrl, path, query, requestBody)) {
+            // Bound the body before buffering it: a rogue/malfunctioning host must not be able to
+            // OOM the client with an arbitrarily large control-plane response (same idiom as the
+            // clipboard cap in getClipboard()).
+            if (resp.source().request(MAX_HTTP_RESPONSE_BYTES + 1)) {
+                throw new IOException("HTTP response too large: " + path);
+            }
+            String respString = resp.source().readUtf8();
 
             if (verbose && !path.equals("serverinfo")) {
                 LimeLog.info(getCompleteUrl(baseUrl, path, query)+" -> "+respString);
@@ -713,7 +722,11 @@ public class NvHTTP {
             if (response.code() != 200) {
                 throw new HostHttpResponseException(response.code(), "The host rejected sleep discovery.");
             }
-            capabilityXml = response.body().string();
+            ResponseBody discoveryBody = response.body();
+            if (discoveryBody.source().request(MAX_HTTP_RESPONSE_BYTES + 1)) {
+                throw new IOException("power-actions response too large");
+            }
+            capabilityXml = discoveryBody.source().readUtf8();
         }
         String token = confirmedSleepToken(parsePowerResponse(capabilityXml));
 
@@ -722,7 +735,11 @@ public class NvHTTP {
                 .post(RequestBody.create("", MediaType.parse("application/x-www-form-urlencoded")))
                 .build();
         try (Response response = client.newCall(action).execute()) {
-            String acceptanceXml = response.body().string();
+            ResponseBody acceptanceBody = response.body();
+            if (acceptanceBody.source().request(MAX_HTTP_RESPONSE_BYTES + 1)) {
+                throw new IOException("power-actions response too large");
+            }
+            String acceptanceXml = acceptanceBody.source().readUtf8();
             if (response.code() != 202 || !isSleepAccepted(parsePowerResponse(acceptanceXml))) {
                 throw new HostHttpResponseException(response.code(), "The host did not acknowledge the sleep request.");
             }
@@ -753,6 +770,11 @@ public class NvHTTP {
     // addresses a command by its position.
     static final int MAX_SERVER_COMMANDS = 64;
     static final int MAX_SERVER_COMMAND_LENGTH = 256;
+
+    // Bound on <App> entries parsed from a host's app list. The list is streamed and grown
+    // entry-by-entry, so a host advertising thousands upon thousands of apps (or a hostile one
+    // streaming an endless list) must not be able to make the client allocate without limit.
+    static final int MAX_APPLIST_APPS = 10000;
 
     static List<String> boundServerCmds(List<String> commands) {
         if (commands == null) {
@@ -969,6 +991,9 @@ public class NvHTTP {
                 }
                 currentTag.push(xpp.getName());
                 if (xpp.getName().equals("App")) {
+                    if (appList.size() >= MAX_APPLIST_APPS) {
+                        throw new XmlPullParserException("app list exceeds " + MAX_APPLIST_APPS + " apps");
+                    }
                     appList.addLast(new NvApp());
                 }
                 break;
