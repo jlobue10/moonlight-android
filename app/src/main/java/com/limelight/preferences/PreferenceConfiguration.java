@@ -250,6 +250,9 @@ public class PreferenceConfiguration {
     public static final int FRAME_PACING_BALANCED = 1;
     public static final int FRAME_PACING_CAP_FPS = 2;
     public static final int FRAME_PACING_MAX_SMOOTHNESS = 3;
+    // Each frame is released for a display refresh chosen from its host timestamp and the
+    // display's frame timelines (Android 13+). Game falls back to balanced on older versions.
+    public static final int FRAME_PACING_DISPLAY_TIMED = 4;
 
     public static final String RES_360P = "640x360";
     public static final String RES_480P = "854x480";
@@ -740,6 +743,9 @@ private static int getFramePacingValue(Context context) {
         }
         else if (str.equals("smoothness")) {
             return FRAME_PACING_MAX_SMOOTHNESS;
+        }
+        else if (str.equals("display-timed")) {
+            return FRAME_PACING_DISPLAY_TIMED;
         }
         else if (str.equals("warp") || str.equals("warp2")) {
             // Warp modes present the newest frame as soon as it is decoded, like "latency";
