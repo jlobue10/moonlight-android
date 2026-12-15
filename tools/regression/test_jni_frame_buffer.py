@@ -195,7 +195,7 @@ int main(void){
         check(result==DR_OK&&pwLength==16&&pwCount==2&&pwCritical==1&&stagedCount==4&&memcmp(stagedInts,expectedSparse,sizeof(expectedSparse))==0&&!invalid,
               "an empty buffer is left out of the packet map and the critical prefix");
         // Setup remembers the negotiated format; cleanup releases the map with the frame buffer
-        reset();DecodedFrameBuffer=NULL;original.globals=0;result=BridgeDrSetup(0x10000,1920,1080,60,NULL,0);
+        reset();DecodedFrameBuffer=NULL;original.globals=0;result=BridgeDrSetup(VIDEO_FORMAT_PYROWAVE,1920,1080,60,NULL,0);
         check(result==0&&PyroWaveStream,"setup of a PyroWave stream selects per-packet delivery");
         result=BridgeDrSubmitDecodeUnit(&pw);
         BridgeDrCleanup();

@@ -7,13 +7,21 @@ link in the same room. The host side is Vibepollo 2.0.0 and newer (never auto-se
 
 ## What the branch adds
 - **Protocol:** `jlobue10/moonlight-common-c` branch `pyrowave` (submodule) carries the negotiation
-  from joemossjr16's fork, extended to Vibepollo's four profiles: `VIDEO_FORMAT_PYROWAVE` (0x10000),
-  `_444` (0x20000), `_HDR10` (0x40000, 10-bit 4:2:0) and `_HDR10_444` (0x80000, 10-bit 4:4:4), the
-  matching `SCM_PYROWAVE*` server bits (0x00800000 .. 0x04000000), the `PYROWAVE/90000` SDP marker
-  and `bitStreamFormat 3`, and a larger RTP receive buffer (8192 packets) for the packet rates
+  from joemossjr16's fork, extended to Vibepollo's four profiles: `VIDEO_FORMAT_PYROWAVE` (0x01000000),
+  `_444` (0x02000000), `_HDR10` (0x04000000, 10-bit 4:2:0) and `_HDR10_444` (0x08000000, 10-bit
+  4:4:4), the matching `SCM_PYROWAVE*` server bits, the `PYROWAVE/90000` SDP marker and the
+  `bitStreamFormat` value, and a larger RTP receive buffer (8192 packets) for the packet rates
   involved. The 10-bit profiles are part of `VIDEO_FORMAT_MASK_10BIT`, so the stock SDP code emits
   `dynamicRangeMode=1` for them; the host then streams HDR10 (BT.2020 PQ) when its display is HDR
   and 10-bit SDR otherwise, and says which through the usual HDR mode control message.
+  **Wire values since 20.7.0:** upstream gave the old PyroWave numbers to MPEG-2 and H.263+
+  (`VIDEO_FORMAT` 0x10000/0x40000, `SCM` 0x00800000/0x02000000, `bitStreamFormat` 3/4) and
+  reserved new ones for PyroWave (`SCM` 0x08000000 .. 0x40000000, `bitStreamFormat` 100). Released
+  Vibepollo hosts still advertise the old `SCM` bits (0x00800000 .. 0x04000000) and read
+  `bitStreamFormat 3`, so the client accepts both: the old bits count as PyroWave only when the
+  RTSP DESCRIBE offers `PYROWAVE/90000` with a matching bitstream revision, and such a host is
+  sent 3; a host on the reserved bits is sent 100. `MoonBridge.pyroWaveServerModes()` is the
+  Java mirror used for the bitrate estimate and the HDR request before RTSP runs.
   Since common-c `8880a83` the branch also merges Nonary's `mac-pyrowave` data plane: a PyroWave
   frame with loss that parity could not repair is delivered anyway, one buffer per RTP packet
   with zero-filled `BUFFER_TYPE_LOST` stand-ins for the missing ones, packets that start a record

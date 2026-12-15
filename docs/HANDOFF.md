@@ -44,6 +44,28 @@ original conversation. Everything below is either in this repository, in
 Check the live state first (`gh pr list`, the Actions tab); this section is a snapshot (2026-10-04, late,
 with addenda at the top: 2026-10-13 first, then 2026-10-08).
 
+**2026-12-15 addendum (read this first): upstream sync, 20.7.0.**
+- `moonlight-common-c` `pyrowave` takes upstream master bf0fe07 (36 commits) and Nonary 3904f22
+  (DualSense extended output, 3.5 mm audio status, controller mic). Three things to know:
+  the PyroWave wire values moved (see `docs/PYROWAVE.md`, "Wire values since 20.7.0");
+  upstream dropped hosts older than 7.1.431 while `ControlStream.c` stays this fork's file with
+  its old-generation branches now unreachable (a clean-up, not a behaviour change, is still
+  open); the log callback is set with `LiSetLoggingCallback()` and is no longer a listener field.
+- `moonlight-android` master c1836b55 is merged. Taken: the PiP callbacks
+  (`onPictureInPictureModeChanged` / `onPictureInPictureUiStateChanged`, the fork's overlay and
+  keyboard handling moved into `adjustUiStateForPip`), the early-exit null checks, the LED
+  exception catch, `UiHelper.getDisplay()`, ShortcutManager on an executor, AGP 9.5.3 with
+  Gradle 9.9.4.
+- **Not taken, on purpose:** the migration of pairing, PIN and client-key generation to the
+  moonlight-common-c APIs (upstream d335c81e, 32664c90, 176b9604, f7175201, c3194e6e,
+  c1836b55). `LiNextPairingStep()` builds the `getservercert` request itself and has no place
+  for the `otpauth` value, so OTP pairing (Apollo/Vibepollo) would stop working; it also needs
+  libexpat, which the vendored libraries do not have. Java pairing and BouncyCastle stay.
+  `Pairing.c` is therefore not in `Android.mk`. Revisit when the API can carry extra query
+  arguments. Also not taken: upstream's prebuilt-dependency download (2b66f01c; the fork keeps
+  its vendored OpenSSL 4.0.2 and Opus) and its CI workflow (b33c5453; the fork has its own).
+- The new Nonary DualSense/mic APIs are in the library but not wired into the app yet.
+
 **2026-10-13 addendum (read this first):**
 - **Current release: v20.3.0-fork.101** (versionCode 158, merge 24494f1f). Releases are cut with
   `gh workflow run release.yml -R jlobue10/moonlight-android --ref moonlight-noir -f release_tag=v20.3.0-fork.N`
