@@ -141,7 +141,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private Handler choreographerHandler;
 
     // Display-timed frame pacing (adapted from Clue, see the pacing package). Null in every
-    // other pacing mode. Created in setup(), once Game has settled the pacing mode, and before
+    // other pacing mode. Created in start(), once Game has settled the pacing mode, and before
     // any thread that reads it starts.
     private volatile DisplayTimedPresenter displayTimedPresenter;
 
@@ -846,13 +846,6 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             return 0;
         }
 
-        // Game has settled the pacing mode by now (it falls back to balanced below Android 13)
-        if (prefs.framePacing == PreferenceConfiguration.FRAME_PACING_DISPLAY_TIMED &&
-                DisplayTimedPresenter.isSupported()) {
-            displayTimedPresenter = new DisplayTimedPresenter();
-            LimeLog.info("Frame pacing: timed to the display refresh");
-        }
-
         return initializeDecoder(false);
     }
 
@@ -1395,6 +1388,13 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         if (pyroWaveRenderer != null) {
             // Frames are decoded and presented on the submitting thread.
             return;
+        }
+        // Game has settled the pacing mode by now (it falls back to balanced below Android 13),
+        // and no frame is submitted or released before the threads below exist.
+        if (prefs.framePacing == PreferenceConfiguration.FRAME_PACING_DISPLAY_TIMED &&
+                DisplayTimedPresenter.isSupported()) {
+            displayTimedPresenter = new DisplayTimedPresenter();
+            LimeLog.info("Frame pacing: timed to the display refresh");
         }
         startRendererThread();
         startChoreographerThread();
