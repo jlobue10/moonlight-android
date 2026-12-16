@@ -643,7 +643,7 @@ public class StreamSettings extends AppCompatActivity {
                 }
             }
 
-            Display display = activity.getWindowManager().getDefaultDisplay();
+            Display display = UiHelper.getDisplay(activity);
             float maxSupportedFps = display.getRefreshRate();
 
             // Hide non-supported resolution/FPS combinations

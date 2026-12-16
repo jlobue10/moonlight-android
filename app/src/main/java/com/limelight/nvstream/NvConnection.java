@@ -281,15 +281,15 @@ public class NvConnection {
     private int getNegotiatedBitrate() {
         StreamConfiguration config = context.streamConfig;
         int formats = config.getSupportedVideoFormats();
-        if ((formats & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) == 0 || (context.serverCodecModeSupport & 0x00800000) == 0) {
+        int pyroModes = MoonBridge.pyroWaveServerModes(context.serverCodecModeSupport);
+        if ((formats & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) == 0 || (pyroModes & MoonBridge.SCM_PYROWAVE) == 0) {
             return config.getBitrate();
         }
 
-        // Mirror moonlight-common-c's profile choice (SCM_PYROWAVE_* bits: 0x01000000 4:4:4,
-        // 0x02000000 10-bit, 0x04000000 10-bit 4:4:4) so the budget matches what will stream.
-        boolean serverHdr444 = (context.serverCodecModeSupport & 0x04000000) != 0;
-        boolean serverHdr = (context.serverCodecModeSupport & 0x02000000) != 0;
-        boolean server444 = (context.serverCodecModeSupport & 0x01000000) != 0;
+        // Mirror moonlight-common-c's profile choice so the budget matches what will stream.
+        boolean serverHdr444 = (pyroModes & MoonBridge.SCM_PYROWAVE_HDR10_444) != 0;
+        boolean serverHdr = (pyroModes & MoonBridge.SCM_PYROWAVE_HDR10) != 0;
+        boolean server444 = (pyroModes & MoonBridge.SCM_PYROWAVE_444) != 0;
         boolean use444, use10Bit;
         if ((formats & MoonBridge.VIDEO_FORMAT_PYROWAVE_HDR10_444) != 0 && serverHdr444) {
             use444 = true;
@@ -322,12 +322,13 @@ public class NvConnection {
     // lower-priority HDR codec does not make a higher-priority SDR codec HDR.
     // RTSP still validates SDP/bitstream compatibility later in the handshake.
     private static boolean shouldRequestHdr(int formats, int scm) {
-        if ((scm & 0x00800000) != 0) {
-            if (((formats & MoonBridge.VIDEO_FORMAT_PYROWAVE_HDR10_444) != 0 && (scm & 0x04000000) != 0) ||
-                    ((formats & MoonBridge.VIDEO_FORMAT_PYROWAVE_HDR10) != 0 && (scm & 0x02000000) != 0)) {
+        int pyroModes = (formats & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0 ? MoonBridge.pyroWaveServerModes(scm) : 0;
+        if ((pyroModes & MoonBridge.SCM_PYROWAVE) != 0) {
+            if (((formats & MoonBridge.VIDEO_FORMAT_PYROWAVE_HDR10_444) != 0 && (pyroModes & MoonBridge.SCM_PYROWAVE_HDR10_444) != 0) ||
+                    ((formats & MoonBridge.VIDEO_FORMAT_PYROWAVE_HDR10) != 0 && (pyroModes & MoonBridge.SCM_PYROWAVE_HDR10) != 0)) {
                 return true;
             }
-            if (((formats & MoonBridge.VIDEO_FORMAT_PYROWAVE_444) != 0 && (scm & 0x01000000) != 0) ||
+            if (((formats & MoonBridge.VIDEO_FORMAT_PYROWAVE_444) != 0 && (pyroModes & MoonBridge.SCM_PYROWAVE_444) != 0) ||
                     (formats & MoonBridge.VIDEO_FORMAT_PYROWAVE) != 0) {
                 return false;
             }

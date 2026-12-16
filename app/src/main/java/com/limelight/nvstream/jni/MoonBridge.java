@@ -27,13 +27,33 @@ public class MoonBridge {
     public static final int VIDEO_FORMAT_MASK_AV1 = 0xF000;
     // PyroWave profiles (Moonlight extension, see Limelight.h): the 10-bit ones mean HDR10 on an
     // HDR host display and 10-bit SDR otherwise, told apart by the host's HDR mode message.
-    public static final int VIDEO_FORMAT_PYROWAVE = 0x10000; // PyroWave 8-bit 4:2:0
-    public static final int VIDEO_FORMAT_PYROWAVE_444 = 0x20000; // PyroWave 8-bit 4:4:4
-    public static final int VIDEO_FORMAT_PYROWAVE_HDR10 = 0x40000; // PyroWave 10-bit 4:2:0
-    public static final int VIDEO_FORMAT_PYROWAVE_HDR10_444 = 0x80000; // PyroWave 10-bit 4:4:4
-    public static final int VIDEO_FORMAT_MASK_PYROWAVE = 0xF0000;
-    public static final int VIDEO_FORMAT_MASK_10BIT = 0xCAA00;
-    public static final int VIDEO_FORMAT_MASK_YUV444 = 0xACC04;
+    // Upstream gave 0x10000 and 0x40000 to MPEG-2 and H.263+ and reserved these for PyroWave.
+    public static final int VIDEO_FORMAT_PYROWAVE = 0x01000000; // PyroWave 8-bit 4:2:0
+    public static final int VIDEO_FORMAT_PYROWAVE_444 = 0x02000000; // PyroWave 8-bit 4:4:4
+    public static final int VIDEO_FORMAT_PYROWAVE_HDR10 = 0x04000000; // PyroWave 10-bit 4:2:0
+    public static final int VIDEO_FORMAT_PYROWAVE_HDR10_444 = 0x08000000; // PyroWave 10-bit 4:4:4
+    public static final int VIDEO_FORMAT_MASK_PYROWAVE = 0x0F000000;
+    public static final int VIDEO_FORMAT_MASK_10BIT = 0x0C00AA00;
+    public static final int VIDEO_FORMAT_MASK_YUV444 = 0x0A00CC04;
+
+    // PyroWave bits of ServerCodecModeSupport (SCM_PYROWAVE* in Limelight.h)
+    public static final int SCM_PYROWAVE = 0x08000000;
+    public static final int SCM_PYROWAVE_444 = 0x10000000;
+    public static final int SCM_PYROWAVE_HDR10 = 0x20000000;
+    public static final int SCM_PYROWAVE_HDR10_444 = 0x40000000;
+    public static final int SCM_MASK_PYROWAVE = 0x78000000;
+    public static final int SCM_MASK_PYROWAVE_LEGACY = 0x07800000;
+
+    // The host's PyroWave profiles as SCM_PYROWAVE* bits, as moonlight-common-c reads them
+    // (pyroWaveServerModes): hosts released so far advertise them four bits lower, where
+    // upstream has since put MPEG-2 and H.263+. RTSP settles which one a host means; an
+    // MPEG-2 host mistaken here only gets a PyroWave bitrate estimate that RTSP replaces.
+    public static int pyroWaveServerModes(int serverCodecModeSupport) {
+        if ((serverCodecModeSupport & SCM_MASK_PYROWAVE) != 0) {
+            return serverCodecModeSupport & SCM_MASK_PYROWAVE;
+        }
+        return (serverCodecModeSupport & SCM_MASK_PYROWAVE_LEGACY) << 4;
+    }
 
     public static final int BUFFER_TYPE_PICDATA = 0;
     public static final int BUFFER_TYPE_SPS = 1;
