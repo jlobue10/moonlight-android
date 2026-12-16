@@ -442,12 +442,13 @@
     <string name="videoformat_h264always">Prefer H.264</string>
 
     <string name="title_frame_pacing">Video frame pacing</string>
-    <string name="summary_frame_pacing">Specify how to balance video latency and smoothness. Warp modes stream at 2x/4x the selected FPS and raise the bitrate to match (an Apollo host does that itself when its Limit Framerate option is on)</string>
+    <string name="summary_frame_pacing">Specify how to balance video latency and smoothness. Timed to the display refresh picks the refresh each frame is shown on from the host\'s frame timestamps, without changing the stream\'s frame rate. Warp modes stream at 2x/4x the selected FPS and raise the bitrate to match (an Apollo host does that itself when its Limit Framerate option is on)</string>
     <string name="pacing_warp">Warp Drive (2x FPS from host, Experimental)</string>
     <string name="pacing_warp2">Warp 2 (4x FPS from host, Experimental)</string>
     <string name="pacing_latency">Prefer lowest latency</string>
     <string name="pacing_balanced">Balanced</string>
     <string name="pacing_balanced_alt">Balanced with FPS limit</string>
+    <string name="pacing_display_timed">Timed to the display refresh (Android 13+, Experimental)</string>
     <string name="pacing_smoothness">Prefer smoothest video (may significantly increase latency)</string>
 
 
