@@ -148,7 +148,8 @@ original; these were used as documentation.
   log: `Rumble on gamepad 0: 6600 6600`, `7300 8000`, ... and no `0000 0000`), which with an
   unbounded pulse train left the pads buzzing until the next event. Settings → Input → "Rumble hold
   limit" (default 0.5 s, or "Until the host says stop" for the old behaviour) bounds how long one
-  host event may rumble. The host-side cause is still open (driver `apply_ds5_output` ignores
+  host event may rumble. (The default is "Until the host stops it" since the change after 20.7.0,
+  see "an ordinary rumble lasts until the host stops it" below.) The host-side cause is still open (driver `apply_ds5_output` ignores
   `HAPTICS_SELECT`-only reports? Steam's stop path?); narrowing test = compare `vhf_ds4` and `ds4`.
 - Whether the IMU setting takes effect over BLE (otherwise motion stays at zero; turn the motion
   setting off).
@@ -196,6 +197,69 @@ visible in the stream log:
 Steam Controller BLE: stick extents (raw): left max 1.167 (|x| 0.83 |y| 0.84) in 16/16 sectors,
   peaks W 0.83 NW 1.17 N 0.84 ..., right ...; rim calibration on, extents left 0.830/0.840 right ...
 ```
+
+## After 20.7.0: an ordinary rumble lasts until the host stops it (not tested on hardware)
+
+An ordinary rumble is the host's plain command for the two motors (low and high frequency), as
+opposed to Steam's own haptic reports (0x80 to 0x85, `LI_CCAP_STEAM_HAPTIC`). A host sends it
+only when the value changes: one command starts a rumble, a zero ends it, and nothing is sent
+in between, however long the rumble lasts.
+
+Two timers act on it in this driver:
+
+- The controller's firmware stops a rumble by itself after about 50 ms, so the driver sends the
+  command again every 40 ms, on the cable, the puck and Bluetooth. This is unchanged.
+- The "Rumble hold limit" (fork.14) ends that re-sending some time after the host's last
+  command, with a motors-off of the driver's own. It exists because a Vibepollo 2.0.0 host
+  presenting a DualSense forwarded Steam's menu haptics as rumble and never sent the zero, so
+  the pads buzzed until the next event. Its default was 0.5 s, and that also cut every rumble a
+  game held for longer than half a second (the setting's summary said so).
+
+The default is now "Until the host stops it": the command is sent again until the host's zero,
+and for 60 s at most when the host falls silent (`SteamControllerInput.RUMBLE_LIMIT_MS`).
+60 s is what `ControllerHandler` gives every other controller's vibration for the same reason,
+and what Nightjar uses on Android. As before, the rumble ends at once on the host's zero, at
+the end of the stream and when the controller is removed (`destroy()` sends a zero, `stop()`
+writes motors off), and with the link.
+
+One of Steam's own 0x80 rumble reports keeps a short hold, 0.5 s after the last one
+(`STEAM_RUMBLE_HOLD_MS`): Steam sends it again every 40 to 50 ms while its rumble lasts, so
+nothing is cut, and a zero that is lost is made up for in half a second.
+
+The setting stays, for hosts that never send the zero. A chosen limit applies to both kinds,
+as it did:
+
+| "Rumble hold limit" | ordinary rumble, after the host's last command | Steam's 0x80 report, after the last one |
+|---|---|---|
+| Until the host stops it (default) | 60 s (was: no limit) | 0.5 s (was: no limit) |
+| 0.25 s, 0.5 s, 1 s or 2 s | the limit | the limit |
+
+The setting is stored under a new key, `steam_controller_rumble_limit` (it was
+`steam_controller_rumble_hold`). The old default was written into the stored settings
+(`PcView` calls `PreferenceManager.setDefaultValues` on a first launch, and the settings screen
+stores a list's default when it is shown), so a stored 0.5 s cannot be told from a choice, and
+under the old key the new default would have reached almost nobody who already has the app.
+The price: a limit someone had chosen is not carried over and has to be chosen again.
+
+What this can make worse: on a host that never sends the zero (the DualSense case above, whose
+cause on the host was never found) the pads now buzz for up to 60 s after such an event, until
+a limit is chosen in Settings again.
+
+The behaviour follows Nightjar (RamazanKara's client in the Rubylight repository,
+GPL-3.0-only: `SteamControllerBleDriver.rumble`, `SteamController2026Driver.RUMBLE_LIMIT_MS`,
+Rubylight commits 6e6d8f0166, 89f6fbbf20, 5d38481031 and ae700b45ac). Nightjar has no setting
+for it; the limit setting here is this fork's.
+
+Harnesses: `test_steam_usb.py` (114 checks) and `test_steam_ble.py` (226), each with the hold
+limit a fresh install runs with (read from `preferences.xml`, which must agree with
+`PreferenceConfiguration`): one ordinary rumble command is still sent again after 2 s, the
+host's zero stops it at once, a silent host is cut off at 60 s, the end of the stream stops a
+rumble that is running, one of Steam's 0x80 reports is still held 0.5 s and is never
+interrupted while Steam keeps sending it, and a chosen limit of 2 s ends both kinds. The pulse
+train method ("Bluetooth rumble method") shares the same deadline and has no case of its own.
+No controller and no host were used. To check on hardware: a game that holds a steady rumble
+for some seconds (it used to stop after half a second), on each of the three links, and that
+it stops when the game stops it and when the stream ends.
 
 ## Bluetooth hardware regression follow-up
 

@@ -105,6 +105,21 @@ public class BleRegression {
  static void battery(SteamControllerBle d,int chargeState,int percent)throws Exception{
   Method m=null;for(Class<?> c=d.getClass();c!=null;c=c.getSuperclass()){try{m=c.getDeclaredMethod("handleBattery",byte[].class);break;}catch(NoSuchMethodException ignored){}}m.setAccessible(true);
   batteryState=-1;batteryPercent=-1;m.invoke(d,(Object)new byte[]{(byte)chargeState,(byte)percent});}
+ // The "Rumble hold limit" a fresh install runs with: the setting's default, read from preferences.xml by the script.
+ static final int DEFAULT_HOLD=@DEFAULT_HOLD@;
+ // What the next created driver gets as its hold limit (0 unless a check sets it).
+ static int holdMs;
+ /** Completes the write in flight and those queued behind it. */
+ static void settle(SteamControllerBle d,BluetoothGatt g)throws Exception{
+  BluetoothGattCallback cb=(BluetoothGattCallback)get(d,"gattCallback");
+  for(int i=0;i<64&&(boolean)get(d,"writeBusy");i++)cb.onCharacteristicWrite(g,g.targets.get(g.targets.size()-1),0);}
+ /** Lets time pass in 40 ms steps on a link that completes every write: the rumble re-send chain runs at its own cadence. */
+ static void pass(SteamControllerBle d,BluetoothGatt g,long ms)throws Exception{
+  Runnable refresh=(Runnable)get(d,"rumbleRefresh");
+  for(long t=0;t<ms;t+=40){settle(d,g);SystemClock.now+=40;refresh.run();}}
+ /** 0x80 rumble reports written to B5 since write number 'from': with the motors on, or motors off. */
+ static int rumbleWrites(BluetoothGatt g,BluetoothGattCharacteristic b5,int from,boolean on){
+  int n=0;for(int i=from;i<g.writes.size();i++){byte[] b=g.writes.get(i);if(g.targets.get(i)==b5&&b.length==9&&((b[3]|b[4]|b[6]|b[7])!=0)==on)n++;}return n;}
  static SteamControllerBle create(BluetoothDevice device)throws Exception{return createWith(device,0,100,0);}
  static SteamControllerBle createWith(BluetoothDevice device,int boostDb,int pulseScale,int masterGainDb)throws Exception{return createWith(device,boostDb,pulseScale,masterGainDb,false);}
  static SteamControllerBle createWith(BluetoothDevice device,int boostDb,int pulseScale,int masterGainDb,boolean selfTest)throws Exception{
@@ -116,7 +131,7 @@ public class BleRegression {
    public void deviceRemoved(AbstractController c){} public void deviceAdded(AbstractController c){added++;}
    public void reportControllerBattery(int i,byte s,byte p){batteryState=s;batteryPercent=p;}
    public void reportControllerSteamAttributes(int i,com.limelight.nvstream.input.SteamControllerAttributes a){attrs.add(a);}
-  },new Context(),device,false,false,0,0,0,boostDb,pulseScale,masterGainDb,selfTest,false,false);return d;
+  },new Context(),device,false,false,0,holdMs,0,boostDb,pulseScale,masterGainDb,selfTest,false,false);return d;
  }
  static SteamControllerBle make()throws Exception{SteamControllerBle d=create(new BluetoothDevice());d.start();return d;}
  static BluetoothGattCharacteristic command(){return new BluetoothGattCharacteristic("100f6c34-1735-4313-b402-38567131e5f3",BluetoothGattCharacteristic.PROPERTY_WRITE|BluetoothGattCharacteristic.PROPERTY_READ);}
@@ -369,6 +384,51 @@ public class BleRegression {
    check(old.writes.size()==7,"a report with neither an offered characteristic nor a feature form is dropped");
    d.stop();w=old.writes.size()-1;
    check(w==7&&old.targets.get(w)==outRumble&&Arrays.equals(old.writes.get(w),new byte[9]),"stop() sends its motors-off as a zero 0x80 on B5");}
+  // An ordinary rumble (the host's motor values) arrives once and lasts until the host's zero. The hold
+  // limit a fresh install runs with must not cut it short; a host that falls silent is cut off after 60 s.
+  {holdMs=DEFAULT_HOLD;d=make();holdMs=0;old=(BluetoothGatt)get(d,"gatt");BluetoothGattCharacteristic feat=command();notify.descriptor=null;notify.value=new byte[45];
+   old.service.chars.add(outRumble);old.service.chars.add(outPulse);old.service.chars.add(outCmd);old.service.chars.add(feat);old.service.chars.add(notify);
+   callback=(BluetoothGattCallback)get(d,"gattCallback");callback.onServicesDiscovered(old,0);
+   callback.onCharacteristicWrite(old,feat,0);callback.onCharacteristicWrite(old,feat,0);
+   int from=old.writes.size();
+   d.rumble((short)20000,(short)10000);pass(d,old,2000);
+   int on=rumbleWrites(old,outRumble,from,true);pass(d,old,80);
+   check(on>=45&&rumbleWrites(old,outRumble,from,true)>on&&rumbleWrites(old,outRumble,from,false)==0&&(boolean)get(d,"rumbleActive"),
+         "default hold limit ("+DEFAULT_HOLD+"): one ordinary rumble command is still re-sent every 40 ms after 2 s, with no motors off ("+on+" writes in 2 s)");
+   d.rumble((short)0,(short)0);settle(d,old);on=rumbleWrites(old,outRumble,from,true);
+   boolean off=rumbleWrites(old,outRumble,from,false)==1&&!(boolean)get(d,"rumbleActive");pass(d,old,400);
+   check(off&&rumbleWrites(old,outRumble,from,true)==on&&rumbleWrites(old,outRumble,from,false)==1,"the host's zero stops an ordinary rumble at once: one motors off and no further re-send");
+   from=old.writes.size();d.rumble((short)20000,(short)10000);pass(d,old,59_800);
+   on=rumbleWrites(old,outRumble,from,true);pass(d,old,80);
+   boolean alive=rumbleWrites(old,outRumble,from,true)>on&&rumbleWrites(old,outRumble,from,false)==0;
+   pass(d,old,400);on=rumbleWrites(old,outRumble,from,true);pass(d,old,400);
+   check(alive&&rumbleWrites(old,outRumble,from,false)==1&&rumbleWrites(old,outRumble,from,true)==on&&!(boolean)get(d,"rumbleActive"),
+         "default hold limit: a host that falls silent is re-sent for 60 s (still at 59.9 s), then one motors off ends it");
+   // Steam's own 0x80 report is not an ordinary rumble: Steam sends it again while its rumble lasts.
+   byte[] steamRumble={(byte)0x80,0,0,0,0x10,0x27,0,0x10,0x27,0};
+   from=old.writes.size();d.steamHaptic(steamRumble);pass(d,old,400);
+   boolean held=rumbleWrites(old,outRumble,from,true)>=9&&rumbleWrites(old,outRumble,from,false)==0;
+   pass(d,old,200);on=rumbleWrites(old,outRumble,from,true);pass(d,old,400);
+   check(held&&rumbleWrites(old,outRumble,from,false)==1&&rumbleWrites(old,outRumble,from,true)==on,"default hold limit: one of Steam's own 0x80 reports is held 0.5 s as before, then motors off");
+   from=old.writes.size();for(int i=0;i<50;i++){d.steamHaptic(steamRumble);pass(d,old,40);}
+   boolean steady=rumbleWrites(old,outRumble,from,false)==0&&rumbleWrites(old,outRumble,from,true)>=50;
+   d.steamHaptic(new byte[]{(byte)0x80,0,0,0,0,0,0,0,0,0});settle(d,old);on=rumbleWrites(old,outRumble,from,true);pass(d,old,400);
+   check(steady&&rumbleWrites(old,outRumble,from,false)==1&&rumbleWrites(old,outRumble,from,true)==on,"Steam's 0x80 sent again every 40 ms for 2 s is never interrupted, and Steam's zero stops it at once");
+   from=old.writes.size();d.rumble((short)20000,(short)10000);pass(d,old,1000);
+   settle(d,old);on=rumbleWrites(old,outRumble,from,true);d.stop();
+   boolean stopped=rumbleWrites(old,outRumble,from,false)==1;pass(d,old,200);
+   check(stopped&&rumbleWrites(old,outRumble,from,false)==1&&rumbleWrites(old,outRumble,from,true)==on,"the end of the stream stops an ordinary rumble that was still running: one motors off and no further re-send");}
+  // A chosen hold limit still ends both kinds, for hosts that never send the zero.
+  {holdMs=2000;d=make();holdMs=0;old=(BluetoothGatt)get(d,"gatt");BluetoothGattCharacteristic feat=command();notify.descriptor=null;notify.value=new byte[45];
+   old.service.chars.add(outRumble);old.service.chars.add(outPulse);old.service.chars.add(outCmd);old.service.chars.add(feat);old.service.chars.add(notify);
+   callback=(BluetoothGattCallback)get(d,"gattCallback");callback.onServicesDiscovered(old,0);
+   callback.onCharacteristicWrite(old,feat,0);callback.onCharacteristicWrite(old,feat,0);
+   int from=old.writes.size();d.rumble((short)20000,(short)10000);pass(d,old,1900);
+   boolean alive=rumbleWrites(old,outRumble,from,false)==0;pass(d,old,200);int on=rumbleWrites(old,outRumble,from,true);pass(d,old,400);
+   check(alive&&rumbleWrites(old,outRumble,from,false)==1&&rumbleWrites(old,outRumble,from,true)==on,"a chosen hold limit of 2 s ends an ordinary rumble after 2 s");
+   from=old.writes.size();d.steamHaptic(new byte[]{(byte)0x80,0,0,0,0x10,0x27,0,0x10,0x27,0});pass(d,old,1900);
+   alive=rumbleWrites(old,outRumble,from,false)==0;pass(d,old,200);on=rumbleWrites(old,outRumble,from,true);pass(d,old,400);
+   check(alive&&rumbleWrites(old,outRumble,from,false)==1&&rumbleWrites(old,outRumble,from,true)==on,"and holds one of Steam's own 0x80 reports as long, as before");d.stop();}
   // A stack/link status (0x80 and up, here 133) on a write request switches the link to
   // write-without-response and re-sends; it is not a refusal by the controller.
   {d=make();old=(BluetoothGatt)get(d,"gatt");BluetoothGattCharacteristic feat=command();
@@ -1149,6 +1209,19 @@ public class ManagerHarness {
  static boolean hasPermission(Context c){return true;}
  public void start(BluetoothDevice d){startDriver(d);}
 """ + '\n'.join(manager_methods).replace('SteamControllerBleManager.this', 'ManagerHarness.this') + '}'
+
+def default_rumble_hold():
+    """The hold limit a fresh install runs with: the setting's default, which the reader of the setting must share."""
+    xml = (ROOT/'app/src/main/res/xml/preferences.xml').read_text()
+    at = xml.index('@array/steam_controller_rumble_hold_names')
+    block = xml[xml.rindex('<ListPreference', 0, at):xml.index('/>', at)]
+    key = re.search(r'android:key="([^"]+)"', block).group(1)
+    default = re.search(r'android:defaultValue="([^"]+)"', block).group(1)
+    config = (JAVA/'com/limelight/preferences/PreferenceConfiguration.java').read_text()
+    assert f'STEAM_CONTROLLER_RUMBLE_HOLD_PREF_STRING = "{key}";' in config, key
+    assert f'prefs.getString(STEAM_CONTROLLER_RUMBLE_HOLD_PREF_STRING, "{default}")' in config, default
+    return int(default)
+TEST = TEST.replace('@DEFAULT_HOLD@', str(default_rumble_hold()))
 
 with tempfile.TemporaryDirectory(prefix='ble-regression-') as directory:
     work = pathlib.Path(directory)

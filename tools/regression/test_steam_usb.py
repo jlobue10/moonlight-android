@@ -74,7 +74,14 @@ public class UsbRegression {
   public void reportControllerSteamAttributes(int i,SteamControllerAttributes a){attrs.add(a);}
   public void deviceAdded(AbstractController c){added.add(c.getControllerId());}public void deviceRemoved(AbstractController c){removed.add(c.getControllerId());}
  }
- static SteamControllerUsb make(UsbDevice d,UsbDeviceConnection c,Events e){return new SteamControllerUsb(d,c,100,new UsbServiceRelay(e),new Context(),true,false,SteamControllerInput.GRIPS_PADDLES,500,false);}
+ static SteamControllerUsb make(UsbDevice d,UsbDeviceConnection c,Events e){return make(d,c,e,500);}
+ static SteamControllerUsb make(UsbDevice d,UsbDeviceConnection c,Events e,int holdMs){return new SteamControllerUsb(d,c,100,new UsbServiceRelay(e),new Context(),true,false,SteamControllerInput.GRIPS_PADDLES,holdMs,false);}
+ // The "Rumble hold limit" a fresh install runs with: the setting's default, read from preferences.xml by the script.
+ static final int DEFAULT_HOLD=@DEFAULT_HOLD@;
+ /** Lets virtual time pass in 40 ms steps while the controller keeps reporting (a silent slot expires after 3 s). */
+ static void pass(Object s,long ms)throws Exception{for(long t=0;t<ms;t+=40){SystemClock.now+=40;input(s,state(0x42),54);Handler.runReady();}}
+ /** 0x80 rumble reports written to a slot's endpoint: with the motors on, or motors off. */
+ static long rumbleWrites(UsbDeviceConnection io,int ep,boolean on){return io.tx.stream().filter(t->t.endpoint==ep&&t.data.length==10&&t.data[0]==(byte)0x80&&((t.data[4]|t.data[5]|t.data[7]|t.data[8])!=0)==on).count();}
  static byte[] state(int id){byte[] r=new byte[id==0x42?54:46];r[0]=(byte)id;r[1]=3;int buttons=1|(1<<6)|(1<<7)|(1<<14)|(1<<20)|(1<<21)|(1<<25)|(1<<28)|(1<<29);for(int i=0;i<4;i++)r[i+2]=(byte)(buttons>>(8*i));
   put16(r,6,32767);put16(r,8,16384);put16(r,10,16384);put16(r,12,-16384);put16(r,14,-32767);put16(r,16,32767);
   int p=id==0x47?20:18;if(id==0x47)put16(r,18,0xabcd);put16(r,p,-16384);put16(r,p+2,16384);put16(r,p+4,16384);put16(r,p+6,16384);put16(r,p+8,-16384);put16(r,p+10,8192);
@@ -189,6 +196,41 @@ public class UsbRegression {
   relay.reportControllerSteamAttributes(100,forwarded);relay.listener=recoverEvents;int forwardedBefore=recoverEvents.attrs.size();
   relay.reportControllerSteamAttributes(100,forwarded);
   check(recoverEvents.attrs.size()==forwardedBefore+1&&recoverEvents.attrs.get(forwardedBefore)==forwarded,"the USB service delivers late attributes to the current listener and safely ignores an absent listener");
+  // An ordinary rumble (the host's motor values) arrives once and lasts until the host's zero. The hold
+  // limit a fresh install runs with must not cut it short; a host that falls silent is cut off after 60 s.
+  {UsbDeviceConnection ri=new UsbDeviceConnection();Events re=new Events();SteamControllerUsb rd=make(new UsbDevice(),ri,re,DEFAULT_HOLD);rd.start();Object rs=slot(rd,2);AbstractController rc=(AbstractController)rs;
+   input(rs,state(0x42),54);Handler.runReady();ri.tx.clear();
+   rc.rumble((short)1234,(short)5678);Handler.runReady();pass(rs,2000);
+   long on=rumbleWrites(ri,2,true);pass(rs,80);
+   check(on>=45&&rumbleWrites(ri,2,true)>on&&rumbleWrites(ri,2,false)==0,"default hold limit ("+DEFAULT_HOLD+"): one ordinary rumble command is still re-sent every 40 ms after 2 s, with no motors off ("+on+" writes in 2 s)");
+   rc.rumble((short)0,(short)0);Handler.runReady();on=rumbleWrites(ri,2,true);
+   boolean off=rumbleWrites(ri,2,false)==1;pass(rs,400);
+   check(off&&rumbleWrites(ri,2,true)==on&&rumbleWrites(ri,2,false)==1,"the host's zero stops an ordinary rumble at once: one motors off and no further re-send");
+   ri.tx.clear();rc.rumble((short)1234,(short)5678);Handler.runReady();pass(rs,59_800);
+   on=rumbleWrites(ri,2,true);pass(rs,80);
+   boolean alive=rumbleWrites(ri,2,true)>on&&rumbleWrites(ri,2,false)==0;
+   pass(rs,400);on=rumbleWrites(ri,2,true);pass(rs,400);
+   check(alive&&rumbleWrites(ri,2,false)==1&&rumbleWrites(ri,2,true)==on,"default hold limit: a host that falls silent is re-sent for 60 s (still at 59.9 s), then one motors off ends it");
+   // Steam's own 0x80 report is not an ordinary rumble: Steam sends it again while its rumble lasts.
+   byte[] steamRumble={(byte)0x80,0,0,0,0x10,0x27,0,0x10,0x27,0};
+   ri.tx.clear();rc.steamHaptic(steamRumble);Handler.runReady();pass(rs,400);
+   boolean held=rumbleWrites(ri,2,true)>=9&&rumbleWrites(ri,2,false)==0;pass(rs,200);on=rumbleWrites(ri,2,true);pass(rs,400);
+   check(held&&rumbleWrites(ri,2,false)==1&&rumbleWrites(ri,2,true)==on,"default hold limit: one of Steam's own 0x80 reports is held 0.5 s as before, then motors off");
+   ri.tx.clear();for(int i=0;i<50;i++){rc.steamHaptic(steamRumble);Handler.runReady();pass(rs,40);}
+   boolean steady=rumbleWrites(ri,2,false)==0&&rumbleWrites(ri,2,true)>=50;
+   rc.steamHaptic(new byte[]{(byte)0x80,0,0,0,0,0,0,0,0,0});Handler.runReady();on=rumbleWrites(ri,2,true);pass(rs,400);
+   check(steady&&rumbleWrites(ri,2,false)==1&&rumbleWrites(ri,2,true)==on,"Steam's 0x80 sent again every 40 ms for 2 s is never interrupted, and Steam's zero stops it at once");
+   ri.tx.clear();rc.rumble((short)1234,(short)5678);Handler.runReady();pass(rs,1000);close(rd);on=rumbleWrites(ri,2,true);SystemClock.now+=400;Handler.runReady();
+   check(ri.tx.stream().anyMatch(t->t.endpoint==2&&t.data.length==10&&t.data[0]==(byte)0x80&&(t.data[4]|t.data[5]|t.data[7]|t.data[8])==0)&&rumbleWrites(ri,2,true)==on,"the end of the stream stops an ordinary rumble that was still running");}
+  // A chosen hold limit still ends both kinds, for hosts that never send the zero.
+  {UsbDeviceConnection ri=new UsbDeviceConnection();Events re=new Events();SteamControllerUsb rd=make(new UsbDevice(),ri,re,2000);rd.start();Object rs=slot(rd,2);AbstractController rc=(AbstractController)rs;
+   input(rs,state(0x42),54);Handler.runReady();ri.tx.clear();
+   rc.rumble((short)1234,(short)5678);Handler.runReady();pass(rs,1900);
+   boolean alive=rumbleWrites(ri,2,false)==0;pass(rs,200);long on=rumbleWrites(ri,2,true);pass(rs,400);
+   check(alive&&rumbleWrites(ri,2,false)==1&&rumbleWrites(ri,2,true)==on,"a chosen hold limit of 2 s ends an ordinary rumble after 2 s");
+   ri.tx.clear();rc.steamHaptic(new byte[]{(byte)0x80,0,0,0,0x10,0x27,0,0x10,0x27,0});Handler.runReady();pass(rs,1900);
+   alive=rumbleWrites(ri,2,false)==0;pass(rs,200);on=rumbleWrites(ri,2,true);pass(rs,400);
+   check(alive&&rumbleWrites(ri,2,false)==1&&rumbleWrites(ri,2,true)==on,"and holds one of Steam's own 0x80 reports as long, as before");close(rd);}
   UsbDevice liveDevice=new UsbDevice();UsbDeviceConnection liveIo=new UsbDeviceConnection();Events liveEvents=new Events();SteamControllerUsb live=make(liveDevice,liveIo,liveEvents);live.start();
   liveIo.receive(2,state(0x42));for(int i=0;i<200&&liveEvents.added.isEmpty();i++)Thread.sleep(5);
   check(liveEvents.added.equals(List.of(100)),"actual read loop discovers a controller from interrupt IN");
@@ -210,6 +252,18 @@ public class UsbServiceRelay implements UsbDriverListener {
  private final List<AbstractController> controllers=new ArrayList<>();
  public UsbServiceRelay(UsbDriverListener l){listener=l;}
 """ + forwarders + '}\n'
+def default_rumble_hold():
+    """The hold limit a fresh install runs with: the setting's default, which the reader of the setting must share."""
+    xml = (ROOT/'app/src/main/res/xml/preferences.xml').read_text()
+    at = xml.index('@array/steam_controller_rumble_hold_names')
+    block = xml[xml.rindex('<ListPreference', 0, at):xml.index('/>', at)]
+    key = re.search(r'android:key="([^"]+)"', block).group(1)
+    default = re.search(r'android:defaultValue="([^"]+)"', block).group(1)
+    config = (JAVA/'com/limelight/preferences/PreferenceConfiguration.java').read_text()
+    assert f'STEAM_CONTROLLER_RUMBLE_HOLD_PREF_STRING = "{key}";' in config, key
+    assert f'prefs.getString(STEAM_CONTROLLER_RUMBLE_HOLD_PREF_STRING, "{default}")' in config, default
+    return int(default)
+TEST = TEST.replace('@DEFAULT_HOLD@', str(default_rumble_hold()))
 with tempfile.TemporaryDirectory() as temp:
     work=Path(temp)
     constants = re.findall(r'public static final (?:byte|short|int) LI_(?:CCAP|CTYPE|TOUCH_EVENT|BATTERY_STATE|MOTION_TYPE|SCATTR)[^;]+;', (JAVA/'com/limelight/nvstream/jni/MoonBridge.java').read_text())

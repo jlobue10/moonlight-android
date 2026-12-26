@@ -389,10 +389,10 @@
             android:title="@string/title_steam_controller_grips"
             app:iconSpaceReserved="false" />
         <ListPreference
-            android:defaultValue="500"
+            android:defaultValue="0"
             android:entries="@array/steam_controller_rumble_hold_names"
             android:entryValues="@array/steam_controller_rumble_hold_values"
-            android:key="steam_controller_rumble_hold"
+            android:key="steam_controller_rumble_limit"
             android:summary="@string/summary_steam_controller_rumble_hold"
             android:title="@string/title_steam_controller_rumble_hold"
             app:iconSpaceReserved="false" />
