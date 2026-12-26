@@ -95,6 +95,8 @@ TEST = r'''import java.lang.reflect.*; import java.util.*; import android.blueto
 import com.limelight.binding.input.driver.*; import com.limelight.binding.input.driver.ble.*;
 public class BleRegression {
  static int failed,checks,states,added,batteryState=-1,batteryPercent=-1,touchDowns,touchMoves,touchUps;
+ // Every packet in the order it was handed over: "S" a state ("Sa" with A held), "D0"/"M0"/"U0" a pad event on that touchpad.
+ static final List<String> order=new java.util.concurrent.CopyOnWriteArrayList<>();
  static List<com.limelight.nvstream.input.SteamControllerAttributes> attrs=new ArrayList<>();
  static byte[] hex(String s){byte[] b=new byte[s.length()/2];for(int i=0;i<b.length;i++)b[i]=(byte)Integer.parseInt(s.substring(2*i,2*i+2),16);return b;}
  static void check(boolean ok,String name){checks++;System.out.println((ok?"PASS ":"FAIL ")+name);if(!ok)failed++;}
@@ -109,9 +111,10 @@ public class BleRegression {
  static SteamControllerBle createWith(BluetoothDevice device,int boostDb,int pulseScale,int masterGainDb)throws Exception{return createWith(device,boostDb,pulseScale,masterGainDb,false);}
  static SteamControllerBle createWith(BluetoothDevice device,int boostDb,int pulseScale,int masterGainDb,boolean selfTest)throws Exception{
   SteamControllerBle d=new SteamControllerBle(1,new UsbDriverListener(){
-   public void reportControllerState(int i,int b,float x,float y,float z,float w,float l,float r){states++;}
+   public void reportControllerState(int i,int b,float x,float y,float z,float w,float l,float r){states++;order.add((b&com.limelight.nvstream.input.ControllerPacket.A_FLAG)!=0?"Sa":"S");}
    public void reportControllerMotion(int i,byte t,float x,float y,float z){}
    public void reportControllerTouch(int i,byte pad,byte type,int pointer,float x,float y,float p){
+    order.add((type==com.limelight.nvstream.jni.MoonBridge.LI_TOUCH_EVENT_DOWN?"D":type==com.limelight.nvstream.jni.MoonBridge.LI_TOUCH_EVENT_UP?"U":"M")+pad);
     if(type==com.limelight.nvstream.jni.MoonBridge.LI_TOUCH_EVENT_DOWN)touchDowns++;else if(type==com.limelight.nvstream.jni.MoonBridge.LI_TOUCH_EVENT_UP)touchUps++;else touchMoves++;}
    public void deviceRemoved(AbstractController c){} public void deviceAdded(AbstractController c){added++;}
    public void reportControllerBattery(int i,byte s,byte p){batteryState=s;batteryPercent=p;}
@@ -300,6 +303,14 @@ public class BleRegression {
   callback.onCharacteristicChanged(old,timestamped);
   check(Math.abs(((float[])get(d,"lastTouchX"))[0]-0.7500076f)<0.0001f,
         "0x47 trackpad coordinate skips the sampling timestamp");
+  // Without pad pacing (this driver) a notification is forwarded as it arrives. The host makes a report of
+  // every packet: a pad's MOVE or UP must leave ahead of the notification's state, a DOWN behind it.
+  order.clear();timestamped.value[1]=0;timestamped.value[20]=0x20;callback.onCharacteristicChanged(old,timestamped);
+  check(order.equals(List.of("M0","S")),"Bluetooth without pad pacing: a button change and a pad move in one notification leave as MOVE, then state "+order);
+  order.clear();timestamped.value[1]=1;timestamped.value[4]=0;callback.onCharacteristicChanged(old,timestamped);
+  check(order.equals(List.of("U0","Sa")),"Bluetooth without pad pacing: a button change and a lift leave as UP, then state "+order);
+  order.clear();timestamped.value[1]=0;timestamped.value[4]=2;callback.onCharacteristicChanged(old,timestamped);
+  check(order.equals(List.of("S","D0")),"Bluetooth without pad pacing: a button change and a first touch leave as state, then DOWN "+order);
   before=states;notify.value=new byte[45];callback.onCharacteristicChanged(old,notify);
   output.value=new byte[45];callback.onCharacteristicChanged(old,output);
   check(states==before,"old and unrelated long reports cannot overwrite selected 0x47 input");

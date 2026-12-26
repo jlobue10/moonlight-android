@@ -40,7 +40,9 @@ boundaries. See each script for the exact boundary being replaced.
   wake-up and what it costs, a late wake-up before a lift, stalls, rest, late, early
   and doubled samples, buttons behind a pad packet, backlog, release) and
   the production input class with its worker thread (order of pad events and button
-  states, link loss, announcement).
+  states, link loss, announcement) and without pacing (a pad's MOVE or UP ahead of
+  the sample's state, a DOWN behind it; also in `test_steam_usb.py` for the cable
+  and the puck and in `test_steam_ble.py` for an unpaced notification).
 - `test_steam_ble.py`: actual BLE driver; queue limits, stale callbacks,
   disconnected rumble, subscription failures, write timeout recovery, and first
   state delivery across announcement/reconnect while deduplicating live packets.

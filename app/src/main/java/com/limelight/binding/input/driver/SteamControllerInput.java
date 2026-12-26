@@ -476,12 +476,11 @@ public abstract class SteamControllerInput extends AbstractController {
         // The firmware streams at 250 Hz whether or not anything moved. An unchanged
         // state would still cost the handler's aggregation pass, a JNI call and a reliable
         // ENet packet (plus its ACK) each time; the host keeps the last state on its own.
-        if (reportedStateValid && buttonFlags == reportedButtonFlags
+        boolean stateChanged = !(reportedStateValid && buttonFlags == reportedButtonFlags
                 && leftTrigger == reportedLeftTrigger && rightTrigger == reportedRightTrigger
                 && leftStickX == reportedLeftStickX && leftStickY == reportedLeftStickY
-                && rightStickX == reportedRightStickX && rightStickY == reportedRightStickY) {
-            // unchanged
-        } else {
+                && rightStickX == reportedRightStickX && rightStickY == reportedRightStickY);
+        if (stateChanged) {
             reportedStateValid = true;
             reportedButtonFlags = buttonFlags;
             reportedLeftTrigger = leftTrigger;
@@ -490,7 +489,11 @@ public abstract class SteamControllerInput extends AbstractController {
             reportedLeftStickY = leftStickY;
             reportedRightStickX = rightStickX;
             reportedRightStickY = rightStickY;
-            reportInput();
+            // With pad pacing the state leaves here: reportInput() queues it behind the worker's
+            // pad packets by itself. Without pacing it leaves between the pads, further down.
+            if (padSmoother != null) {
+                reportInput();
+            }
         }
 
         // Touchpads: normalised 0..1 with (0,0) top-left, as SDL does; pressure 0..1
@@ -509,8 +512,27 @@ public abstract class SteamControllerInput extends AbstractController {
             }
         }
         lastStateNs = nowNs;
-        leftPadTouched = updatePad((byte) 0, leftPadTouched, lTouch, s16(p, offset + 17 + (timestampedPads ? 2 : 0)), s16(p, offset + 19 + (timestampedPads ? 2 : 0)), u16(p, offset + 21 + (timestampedPads ? 2 : 0)), nowNs);
-        rightPadTouched = updatePad((byte) 1, rightPadTouched, rTouch, s16(p, offset + 23 + (timestampedPads ? 2 : 0)), s16(p, offset + 25 + (timestampedPads ? 2 : 0)), u16(p, offset + 27 + (timestampedPads ? 2 : 0)), nowNs);
+        // Samples forwarded as they arrive (cable, puck, Bluetooth without pad pacing): the host
+        // turns every packet into a report of its own, so a state sent ahead of this sample's pad
+        // MOVE or UP gives a report with the new buttons and the old pad position, and the whole
+        // pad step follows some tens of microseconds later, which Steam reads as a huge speed.
+        // A pad's MOVE or UP therefore goes ahead of the state. A first touch (DOWN) goes behind
+        // it, and the pad only counts as touched once that DOWN is sent. (The rule is Nightjar's,
+        // AbstractSteamController2026Driver.handleInputPayload.) With pad pacing the worker
+        // orders the packets and the state has left above.
+        int padAt = offset + 17 + (timestampedPads ? 2 : 0);
+        short lX = s16(p, padAt), lY = s16(p, padAt + 2), rX = s16(p, padAt + 6), rY = s16(p, padAt + 8);
+        int lPressure = u16(p, padAt + 4), rPressure = u16(p, padAt + 10);
+        boolean padsAroundState = padSmoother == null;
+        boolean lDown = padsAroundState && lTouch && !leftPadTouched;
+        boolean rDown = padsAroundState && rTouch && !rightPadTouched;
+        if (!lDown) leftPadTouched = updatePad((byte) 0, leftPadTouched, lTouch, lX, lY, lPressure, nowNs);
+        if (!rDown) rightPadTouched = updatePad((byte) 1, rightPadTouched, rTouch, rX, rY, rPressure, nowNs);
+        if (padsAroundState && stateChanged) {
+            reportInput();
+        }
+        if (lDown) leftPadTouched = updatePad((byte) 0, false, true, lX, lY, lPressure, nowNs);
+        if (rDown) rightPadTouched = updatePad((byte) 1, false, true, rX, rY, rPressure, nowNs);
         trackPads();
 
         if (motionEnabled) {
