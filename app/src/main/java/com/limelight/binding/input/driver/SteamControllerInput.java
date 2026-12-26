@@ -165,6 +165,9 @@ public abstract class SteamControllerInput extends AbstractController {
     }
     // The link's state-report interval, smoothed (reports arrive whether or not anything moved).
     private long stateIntervalNs, lastStateNs;
+    // Set by the listener when the stream regains input focus (any thread), taken by the link
+    // thread with its next state report: see requestInputReplay().
+    private volatile boolean inputReplayRequested;
 
     protected SteamControllerInput(int deviceId, UsbDriverListener listener, int productId,
                                    Context context, String calibrationKey, String transportName,
@@ -368,6 +371,19 @@ public abstract class SteamControllerInput extends AbstractController {
     }
 
     /**
+     * The listener dropped this controller's reports while the stream was unfocused, after
+     * sending the host a neutral state and cancelling every pad contact. The next state report
+     * resends the state and a DOWN for every finger still resting on a pad (held across the
+     * change or put down meanwhile); the motion sample goes out with every report anyway.
+     * Lock-free, like the desktop client's requestInputReset(): the listener calls this under
+     * its own lock, which this driver's link thread may be waiting for.
+     */
+    @Override
+    public void requestInputReplay() {
+        inputReplayRequested = true;
+    }
+
+    /**
      * Forgets the pad touches without sending an UP: for touches the host never saw go down
      * (reports decoded before the controller was announced), so the next report sends a DOWN.
      */
@@ -405,6 +421,13 @@ public abstract class SteamControllerInput extends AbstractController {
     protected void handleState(byte[] p, int offset, boolean timestampedPads) {
         if (p.length - offset < 45) {
             return;
+        }
+        if (inputReplayRequested) {
+            // Focus is back: the host holds a neutral state and no contact, whatever this
+            // driver last reported. Forget both, so this report sends them again.
+            inputReplayRequested = false;
+            reportedStateValid = false;
+            forgetTouches();
         }
         int buttons = u32(p, offset + 1);
         stickLogButtonsSeen |= buttons;

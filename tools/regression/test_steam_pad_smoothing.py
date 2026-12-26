@@ -496,6 +496,28 @@ public class PadSmoothingRegression {
   a.state(false,0);
   check(await(()->ann.count(UP)==1),"and it is released normally");
 
+  // Focus regained: the handler cancelled every contact and sent a neutral state while the
+  // stream was unfocused, and dropped what this driver reported meanwhile.
+  final Recorder foc=new Recorder();Probe f=new Probe(foc,false,true);
+  for(int i=0;i<8;i++){f.state(false,0);sleep(15);}
+  f.state(true,0,true);
+  check(await(()->foc.count(DOWN)==1&&foc.states.size()>=2),"a touch and a held button are forwarded");
+  sleep(120);   // the finger rests: the cadence comes to rest and nothing is queued
+  int focStates=foc.states.size(),focTouches=foc.touches.size();
+  f.state(true,0,true);
+  check(foc.states.size()==focStates&&foc.touches.size()==focTouches,"an unchanged report forwards nothing");
+  f.requestInputReplay();
+  check(foc.states.size()==focStates&&foc.touches.size()==focTouches,"a replay request forwards nothing by itself");
+  f.state(true,0,true);
+  check(await(()->foc.count(DOWN)==2&&foc.states.size()==focStates+1)&&foc.count(UP)==0&&(foc.states.get(focStates).buttons&ControllerPacket.A_FLAG)!=0,
+        "after a focus regain the next report resends the held button and a fresh DOWN for the resting finger, with no UP in between");
+  sleep(120);
+  int focAfter=foc.states.size(),focDowns=foc.count(DOWN);
+  f.state(true,0,true);sleep(40);
+  check(foc.states.size()==focAfter&&foc.count(DOWN)==focDowns,"one replay per request");
+  f.state(false,0);
+  check(await(()->foc.count(UP)==1),"and the finger is released normally");
+
   // The diagnostics line names the pacing so a stream log shows it was active.
   final Recorder lg=new Recorder();Probe g=new Probe(lg,false,true);
   com.limelight.LimeLog.lines.clear();

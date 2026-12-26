@@ -1674,6 +1674,22 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         if (!hasFocus && trackpadGestures != null) {
             trackpadGestures.reset();
         }
+
+        updateControllerFocus();
+    }
+
+    /**
+     * The in-app Steam Controller drivers read the controller themselves, so Android does not
+     * stop their input when another window comes in front: tell the controller handler whether
+     * the stream has input focus. That is this window's focus, or the external display control
+     * activity's while the stream is driven from there (it forwards its input events here).
+     */
+    public void updateControllerFocus() {
+        if (controllerHandler == null) {
+            return;
+        }
+        ExternalDisplayControlActivity control = ExternalDisplayControlActivity.instance;
+        controllerHandler.setStreamFocus(hasWindowFocus() || (control != null && control.hasWindowFocus()));
     }
 
     // Round a measured display refresh rate to the nearest integer when it is within 0.05 Hz of

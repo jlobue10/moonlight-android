@@ -130,6 +130,13 @@ public class UsbRegression {
   int statesBeforeReplay=e.states,touchesBeforeReplay=e.touch.size();input(s5,state(0x42),54);Handler.runReady();
   check(e.states==statesBeforeReplay+1&&e.touch.size()==touchesBeforeReplay+2,"listener attachment still resets input deduplication and replays held touches");
   check(io.gets.size()==readsBeforeReplay,"listener attachment preserves the one-query-per-link attribute budget");
+  // Stream focus regained: the handler released this controller on the host while it was unfocused and asks for a replay.
+  int statesBeforeFocus=e.states,touchesBeforeFocus=e.touch.size();((AbstractController)s5).requestInputReplay();
+  check(e.states==statesBeforeFocus&&e.touch.size()==touchesBeforeFocus,"a replay request sends nothing by itself (it may be made under the listener's lock)");
+  input(s5,state(0x42),54);
+  check(e.states==statesBeforeFocus+1&&e.touch.size()==touchesBeforeFocus+2&&e.touch.get(touchesBeforeFocus)[2]==MoonBridge.LI_TOUCH_EVENT_DOWN&&e.touch.get(touchesBeforeFocus+1)[2]==MoonBridge.LI_TOUCH_EVENT_DOWN&&e.touch.get(touchesBeforeFocus)[1]!=e.touch.get(touchesBeforeFocus+1)[1],
+   "after a focus regain the next report resends the unchanged state and a DOWN for the finger resting on each pad");
+  input(s5,state(0x42),54);check(e.states==statesBeforeFocus+1&&e.touch.size()==touchesBeforeFocus+2,"one replay per request: the following unchanged report is deduplicated again");
   byte[] battery=new byte[15];battery[0]=0x43;battery[1]=4;battery[2]=100;input(s5,battery,14);check(e.battery==-1,"truncated battery report is ignored");input(s5,battery,15);check(e.battery==MoonBridge.LI_BATTERY_STATE_FULL&&e.percent==100,"battery state and level are forwarded");
   AbstractController c5=(AbstractController)s5;io.tx.clear();for(int id=0x80;id<=0x85;id++){int n=new int[]{10,8,4,10,9,4}[id-0x80];byte[] r=new byte[n];r[0]=(byte)id;r[1]=1;if(id==0x81)r[6]=1;c5.steamHaptic(r);Handler.runReady();check(io.tx.get(io.tx.size()-1).endpoint==5&&Arrays.equals(io.tx.get(io.tx.size()-1).data,r),"native haptic report "+Integer.toHexString(id)+" reaches only its slot unchanged");}
   int sent=io.tx.size();c5.steamHaptic(new byte[]{(byte)0x81,1});c5.steamHaptic(new byte[64]);for(int side=3;side<256;side++)c5.steamHaptic(pulse(side,0));Handler.runReady();check(io.tx.size()==sent,"invalid haptic IDs, lengths and sides cause no USB writes");
