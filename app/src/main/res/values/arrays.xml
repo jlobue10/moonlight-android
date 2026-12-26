@@ -236,6 +236,7 @@
         <item>@string/pacing_latency</item>
         <item>@string/pacing_balanced</item>
         <item>@string/pacing_balanced_alt</item>
+        <item>@string/pacing_display_timed</item>
         <item>@string/pacing_smoothness</item>
     </string-array>
     <string-array name="video_frame_pacing_values" translatable="false">
@@ -244,6 +245,7 @@
         <item>latency</item>
         <item>balanced</item>
         <item>cap-fps</item>
+        <item>display-timed</item>
         <item>smoothness</item>
     </string-array>
 

@@ -20,6 +20,7 @@ This fork ([jlobue10/moonlight-android](https://github.com/jlobue10/moonlight-an
 - **Surround passthrough.** 5.1 audio can be encoded on the device to Dolby Digital, DTS or Dolby TrueHD and passed through over HDMI to a TV, soundbar or receiver that does not accept multichannel PCM (Audio settings, off by default). Details: [docs/SURROUND_PASSTHROUGH.md](docs/SURROUND_PASSTHROUGH.md).
 - **Host sleep.** A paired, idle host that advertises the power-action extension (Vibepollo/Amaterasu, as in Nonary's moonlight-qt) gets a "Put PC to sleep" entry in its long-press menu, next to Wake-On-LAN for the way back. Hosts without the extension show no entry.
 - **Per-app stream profile.** An app's long-press menu can bind one of the settings profiles to that app on that host; its streams then use that profile (resolution, frame rate, bitrate, HDR and the rest) in place of the active one.
+- **Frame pacing timed to the display refresh.** An opt-in Frame Pacing mode for Android 13 and newer (Settings, Frame pacing, "Timed to the display refresh", experimental). Each decoded frame is released for a display refresh chosen from the host's frame timestamps and the display's own frame timelines, so frames near a refresh deadline do not alternate between two refreshes. It does not change or limit the stream's frame rate: a stream faster than the panel still runs at its full rate and the display shows the newest frame. The policy is adapted from [Clue](https://github.com/DanielD2G/Clue) by DanielD2G and the Clue contributors (GPL-3.0), see [Credits](#credits).
 - **Frametime graph.** An optional line in the full performance stats that draws the arrival interval of the last 48 frames (Settings, under the performance stats options).
 - **Host capture latency.** With a host that sends capture timestamps, the performance overlay shows the time from the host capturing a frame to its first packet arriving, with the clock uncertainty.
 - **Desktop touchpad mode.** Opt-in tools for a captured touchpad with a keyboard: 3- and 4-finger swipes and taps as Windows shortcuts, pinch to zoom, a typing pause and edge rejection for palms, scroll speed, an app-drawn cursor that follows the finger without the stream's delay, and Ctrl+Shift+M / Ctrl+Shift+I / Ctrl+Alt+` shortcuts (Input settings, all off by default). Details: [docs/DESKTOP_TOUCHPAD.md](docs/DESKTOP_TOUCHPAD.md).
@@ -97,3 +98,8 @@ The main repo had stayed silent for 5 months, with nobody actually responding to
 
 Moonlight is the work of students at [Case Western](http://case.edu) and was
 started as a project at [MHacks](http://mhacks.org).
+
+# Credits
+
+- [Moonlight](https://github.com/moonlight-stream/moonlight-android) by Cameron Gutman and contributors, and [Artemis](https://github.com/ClassicOldSong/moonlight-android) by ClassicOldSong, which this fork is built on.
+- [Clue](https://github.com/DanielD2G/Clue) by DanielD2G and the Clue contributors (GPL-3.0): the "Timed to the display refresh" frame pacing mode. `PresentPolicy`, `HostTimeMap` and their tests in `com.limelight.binding.video.pacing` are adapted from Clue's `com.clue.video` package, and `DisplayTimedPresenter` follows Clue's `CluePresenter` and `ClueVsyncSource`. Each file's header says where it comes from and how it was changed.

@@ -16,6 +16,7 @@ import org.jcodec.codecs.h264.io.model.VUIParameters;
 import com.limelight.BuildConfig;
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.binding.video.pacing.DisplayTimedPresenter;
 import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -139,6 +140,11 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private long lastRenderedFrameTimeNanos;
     private HandlerThread choreographerHandlerThread;
     private Handler choreographerHandler;
+
+    // Display-timed frame pacing (adapted from Clue, see the pacing package). Null in every
+    // other pacing mode. Created in start(), once Game has settled the pacing mode, and before
+    // any thread that reads it starts.
+    private volatile DisplayTimedPresenter displayTimedPresenter;
 
     private int numSpsIn;
     private int numPpsIn;
@@ -644,6 +650,12 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         // Start the decoder
         videoDecoder.start();
 
+        // A new or restarted decoder starts without a relation to the host clock
+        DisplayTimedPresenter presenter = displayTimedPresenter;
+        if (presenter != null) {
+            presenter.reset();
+        }
+
 // Diagnostics: dump negotiated input/output formats and check vendor keys acceptance
         try {
             MediaFormat __inF = videoDecoder.getInputFormat();
@@ -1147,7 +1159,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     }
 
     private void startChoreographerThread() {
-        if (prefs.framePacing != PreferenceConfiguration.FRAME_PACING_BALANCED) {
+        if (prefs.framePacing != PreferenceConfiguration.FRAME_PACING_BALANCED &&
+                displayTimedPresenter == null) {
             // Not using Choreographer in this pacing mode
             return;
         }
@@ -1161,6 +1174,18 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         choreographerHandler.post(new Runnable() {
             @Override
             public void run() {
+                if (displayTimedPresenter != null) {
+                    // The presenter only needs the display's frame timelines; frames are
+                    // released by the renderer thread.
+                    displayTimedPresenter.startVsync(new Runnable() {
+                        @Override
+                        public void run() {
+                            // The same recovery handshake doFrame() does for balanced pacing
+                            doCodecRecoveryIfRequired(CR_FLAG_CHOREOGRAPHER);
+                        }
+                    });
+                    return;
+                }
                 Choreographer.getInstance().postFrameCallback(MediaCodecDecoderRenderer.this);
             }
         });
@@ -1198,7 +1223,12 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                     presentationTimeUs = info.presentationTimeUs;
                                 }
 
-                                if (prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
+                                if (displayTimedPresenter != null) {
+                                    // Release for the display refresh picked from the frame's
+                                    // host timestamp
+                                    displayTimedPresenter.release(videoDecoder, lastIndex, presentationTimeUs);
+                                }
+                                else if (prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
                                         prefs.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS) {
                                     // In max smoothness or cap FPS mode, we want to never drop frames
                                     // Use a PTS that will cause this frame to never be dropped
@@ -1360,6 +1390,13 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             // Frames are decoded and presented on the submitting thread.
             return;
         }
+        // Game has settled the pacing mode by now (it falls back to balanced below Android 13),
+        // and no frame is submitted or released before the threads below exist.
+        if (prefs.framePacing == PreferenceConfiguration.FRAME_PACING_DISPLAY_TIMED &&
+                DisplayTimedPresenter.isSupported()) {
+            displayTimedPresenter = new DisplayTimedPresenter();
+            LimeLog.info("Frame pacing: timed to the display refresh");
+        }
         startRendererThread();
         startChoreographerThread();
     }
@@ -1390,6 +1427,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
                     // Deregister the frame callback (if registered)
                     Choreographer.getInstance().removeFrameCallback(MediaCodecDecoderRenderer.this);
+                    if (displayTimedPresenter != null) {
+                        displayTimedPresenter.stopVsync();
+                    }
                 }
             });
         }
@@ -1416,6 +1456,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 // status back to true.
                 Thread.currentThread().interrupt();
             }
+        }
+
+        if (displayTimedPresenter != null) {
+            LimeLog.info(displayTimedPresenter.summary());
         }
 
         // Wait for the renderer thread to shut down
@@ -1771,7 +1815,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     @Override
     public int submitDecodeUnit(byte[] decodeUnitData, int decodeUnitLength, int decodeUnitType,
                                 int frameNumber, int frameType, char frameHostProcessingLatency,
-                                long receiveTimeUs, long enqueueTimeUs) {
+                                long receiveTimeUs, long enqueueTimeUs,
+                                long hostPresentationTimeUs) {
         if (stopping) {
             // Don't bother if we're stopping
             return MoonBridge.DR_OK;
@@ -2070,6 +2115,11 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
         // Copy data from our buffer list into the input buffer
         nextInputBuffer.put(decodeUnitData, 0, decodeUnitLength);
+
+        if (displayTimedPresenter != null) {
+            // Keyed by the PTS MediaCodec will hand back with the decoded frame
+            displayTimedPresenter.rememberHostTime(timestampUs, hostPresentationTimeUs);
+        }
 
         if (!queueNextInputBuffer(timestampUs, codecFlags)) {
             return MoonBridge.DR_NEED_IDR;

@@ -776,6 +776,14 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             LimeLog.info("LFR enabled: forcing minimum-latency frame pacing");
         }
 
+        // Display-timed pacing needs the Choreographer frame timelines of Android 13. Older
+        // versions get balanced pacing, the closest mode that also paces against the display.
+        if (prefConfig.framePacing == PreferenceConfiguration.FRAME_PACING_DISPLAY_TIMED &&
+                !com.limelight.binding.video.pacing.DisplayTimedPresenter.isSupported()) {
+            prefConfig.framePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
+            LimeLog.info("Display-timed frame pacing needs Android 13: using balanced pacing");
+        }
+
 // Don't stream HDR if the decoder can't support it
         if (willStreamHdr && !decoderRenderer.isHevcMain10Hdr10Supported() && !decoderRenderer.isAv1Main10Supported()) {
             willStreamHdr = false;
