@@ -29,9 +29,10 @@ later (ACL connected broadcast). Each driver:
 1. connects GATT (`TRANSPORT_LE`, high connection priority, MTU 100), discovers the Valve service,
    uses feature characteristic `0x100f6c34` for commands, and decodes state from characteristic
    `0x100f6c7c` (report 0x47) or `0x100f6c7a` (report 0x45), plus battery `0x100f6c78` when available.
-   Report 0x47 is preferred when both exist. Every notify characteristic in `0x100f6c75..7c` is
-   subscribed so command acknowledgements stay visible in the log, but only the selected state
-   characteristic is decoded. Setup requires a successful state subscription; battery success
+   Report 0x47 is preferred when both exist. Only what the driver reads is subscribed: the
+   selected state characteristic, battery, and the haptic acknowledgement `0x100f6c79` (builds up
+   to 20.7.0 subscribed every notify characteristic in `0x100f6c75..7c`; see "After 20.7.0:
+   Bluetooth notification hygiene"). Setup requires a successful state subscription; battery success
    alone does not announce a controller. The HID output reports 0x80..0x89 each have their own
    writable characteristic at `0x100f6cb5` + (id − 0x80) (B5 = 0x80 rumble, B6 = 0x81 pulse,
    B7 = 0x82 haptic command, ...), mirroring the input reports on `0x100f6c75` + (id − 0x40)
@@ -70,7 +71,8 @@ later (ACL connected broadcast). Each driver:
    re-sends the whole settings triple, and `stop()` restores lizard mode through the same queue
    before closing the link (fork.28);
 5. on stop restores the default digital mappings and settings so the controller works as a
-   keyboard/mouse for the rest of the system again.
+   keyboard/mouse for the rest of the system again, then turns the notifications of the whole
+   `0x100f6c75..7c` range off on the controller.
 
 ### Button mapping
 
@@ -282,6 +284,72 @@ They cannot establish physical Bluetooth compatibility. Retest on the affected d
    default controller behavior returns.
 4. Test rumble/haptics separately. Existing feature-command haptic conversion remains in place;
    physical haptic behavior is not established by the input-path fix.
+
+### After 20.7.0: Bluetooth notification hygiene (not tested on hardware)
+
+Up to 20.7.0 the driver subscribed to every notify characteristic in `0x100f6c75..7c` and never
+turned a subscription off. A bonded Bluetooth LE device keeps its subscription settings (the
+client configuration descriptors) across connections, so after the first stream the controller
+had all eight switched on for this device for good, including the two that Nightjar names as
+the lizard mode mouse (`75`, report 0x40 by the id mapping above) and keyboard (`76`, report
+0x41) reports. Nightjar (RamazanKara, GPL-3.0-only, `SteamControllerBleDriver`) subscribes to
+state and battery only, turns its subscriptions off when it stops, and reports that this fixed
+a controller that lost lizard mode after a disconnect and reconnect (Rubylight 141f621455;
+their finding, not reproduced here).
+
+What changed, in `SteamControllerBle`:
+
+- **Subscriptions.** With a 0x45/0x47 state characteristic present, only what the driver reads
+  is subscribed, in this order: the selected state characteristic (`7c`, else `7a`), battery
+  (`78`) and the 0x44 haptic acknowledgement (`79`, counted in the 10 s haptic summary). Not
+  subscribed any more: `75`, `76`, `77` (report 0x42), `7b` (report 0x46) and the state layout
+  that was not selected; the driver never decoded any of them. The connect log line is now
+  `subscribing to 3 of 8 notify characteristics`. Firmware with neither `7a` nor `7c` (the
+  "legacy range" of the first hardware test) is unchanged: which characteristic carries state
+  there is unknown, so the whole range is still subscribed.
+- **Fallback.** The announcement is unchanged (as soon as the subscriptions and the setup are
+  done). If no full-size state report has arrived by then and none arrives within 1 s
+  (`FIRST_STATE_REPORT_MS`), the rest of the range is subscribed as well, which is what 20.7.0
+  did from the start, with the warning `no state report within 1000 ms of setup; subscribing to
+  the other 5 notify characteristics as well`. That line in a stream log means the narrowed list
+  did not deliver on that controller: report it.
+- **Stop.** Behind the motors-off and the two restore commands, in the same queue, `stop()`
+  writes "notifications off" for every characteristic the link subscribed (state, battery,
+  acknowledgement, plus the fallback's), then for the rest of the range, which clears what
+  earlier builds left switched on. The link closes from the last completion; the forced close
+  comes 600 ms after `stop()` instead of 400 ms when there are such writes (`stop()` itself
+  returns at once, as before). On a link that drops instead of being stopped nothing can be
+  written; the next orderly stop clears the range.
+- **Subscription writes are optional work.** After setup they go through the write queue, one
+  GATT operation at a time. One the stack refuses is retried for 250 ms and then dropped with
+  the others queued behind it; one that completes with an error is logged and skipped. Neither
+  recycles the link.
+- **Self-repair.** Since `stop()` now turns subscriptions off on the controller, a driver of an
+  earlier stream that stops late (Android destroys the old activity after the next stream has
+  started) would silence the new stream's link, the same way its restore commands already
+  bring lizard mode back until the next keep-alive. The keep-alive therefore also watches the
+  state reports: after two keep-alives (2 s) without one it writes the link's subscriptions
+  again, with the same values, and repeats while the link stays silent (`no state report for
+  2000 ms; writing this link's 3 subscriptions again`, logged once per link). Over Bluetooth
+  the controller sends a state report every connection interval, so this should not run in
+  normal use.
+
+Left alone on purpose: the firmware watchdog (setting 71) and the lizard on/off writes, where
+Nightjar and this driver chose differently and only hardware can settle it; and Nightjar's
+"announce only after the first state report, then retry on the other state characteristic and
+recycle the link". Here the controller is announced as before, because the existing checks pin
+that order and a link that is silent for a moment must not be recycled into a reconnect loop.
+
+Regression checks (`tools/regression/test_steam_ble.py`, `subscriptionHygiene`): the
+subscription list and its order with both state layouts offered, the legacy range, the fallback
+(armed only without a state report, one write at a time behind the setup writes, once per link,
+link and announcement kept), the stop sequence and its order (restores first, own subscriptions,
+then the rest of the range; close from the last completion; 600 ms and 400 ms forced close),
+a stop during setup, refused and failed subscription writes during a stream and during stop,
+and the keep-alive rewrite. None of this says anything about the firmware: what to look for on
+hardware is (1) `subscribing to 3 of 8`, no fallback or rewrite warning, and input, battery
+and haptics working as before; (2) after a stream, the controller working as keyboard/mouse
+again, also after switching it off and on; (3) a second stream connecting as fast as the first.
 
 ### fork.97: haptics over the output characteristics
 
