@@ -44,6 +44,9 @@ boundaries. See each script for the exact boundary being replaced.
 - `test_steam_ble.py`: actual BLE driver; queue limits, stale callbacks,
   disconnected rumble, subscription failures, write timeout recovery, and first
   state delivery across announcement/reconnect while deduplicating live packets.
+  Notification hygiene: only state, battery and acknowledgement are subscribed,
+  the fallback to the whole range, the "notifications off" writes at stop and
+  their order, refused subscription writes, and the keep-alive rewrite.
 - `test_jni_frame_buffer.py`: actual JNI setup, growth and cleanup methods with
   allocation failure injection; local/global reference ownership and retry after
   failed growth. PyroWave frames: whole delivery with the per-packet map (lost
