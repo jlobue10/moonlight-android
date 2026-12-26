@@ -278,7 +278,8 @@ import java.util.*;
 public class GameFocus {
  static class ExternalDisplayControlActivity {static ExternalDisplayControlActivity instance;boolean focus;boolean hasWindowFocus(){return focus;}}
  static class ControllerHandler {final List<Boolean> calls=new ArrayList<>();void setStreamFocus(boolean f){calls.add(f);}}
- ControllerHandler controllerHandler;boolean windowFocus;boolean hasWindowFocus(){return windowFocus;}
+ static class StreamContainer {boolean xr;boolean isXrStereoInUse(){return xr;}}
+ ControllerHandler controllerHandler;StreamContainer streamContainer;boolean windowFocus;boolean hasWindowFocus(){return windowFocus;}
  @GAME_METHOD@
  static int failed;
  static void check(boolean ok,String name){System.out.println((ok?"PASS ":"FAIL ")+name);if(!ok)failed++;}
@@ -294,6 +295,12 @@ public class GameFocus {
   check(g.controllerHandler.calls.equals(List.of(true,false,true,false)),"the external display control activity's focus counts as the stream's (it forwards its input to the stream)");
   g.windowFocus=true;g.updateControllerFocus();
   check(g.controllerHandler.calls.get(4),"the stream window's focus still counts while that activity exists");
+  // Android XR stereo: the app window is hidden and its focus there is not established on a
+  // headset, so the stereo path never releases the controller.
+  ExternalDisplayControlActivity.instance=null;g.windowFocus=false;g.streamContainer=new StreamContainer();
+  g.updateControllerFocus();g.streamContainer.xr=true;g.updateControllerFocus();
+  check(g.controllerHandler.calls.size()==7&&!g.controllerHandler.calls.get(5)&&g.controllerHandler.calls.get(6),
+        "an unfocused window releases the controller in a flat stream, but not while the Android XR stereo path is in use");
   if(failed!=0)System.exit(1);
  }
 }
@@ -337,7 +344,11 @@ with tempfile.TemporaryDirectory(prefix='controller-focus-') as directory:
 # Both windows report their focus changes.
 game_focus = method(game, '    public void onWindowFocusChanged(boolean hasFocus)')
 control_focus = method(control, '    public void onWindowFocusChanged(boolean hasFocus)')
+container = (JAVA / 'com/limelight/ui/StreamContainer.java').read_text(encoding='utf-8')
+xr_in_use = method(container, '    public boolean isXrStereoInUse()') if '    public boolean isXrStereoInUse()' in container else ''
 for ok, name in (
+    ('return xrStereo && xrPresenter != null;' in xr_in_use,
+     "the Android XR stereo path counts as in use from the Full Space request, before the screen is up"),
     ('updateControllerFocus();' in game_focus and game_focus.index('super.onWindowFocusChanged(hasFocus)') < game_focus.index('updateControllerFocus();'),
      "the stream window reports every focus change to the controller handler"),
     ('Game.instance.updateControllerFocus();' in control_focus and control_focus.index('isGameInstanceAvailable()') < control_focus.index('Game.instance.updateControllerFocus();'),

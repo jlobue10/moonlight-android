@@ -1683,13 +1683,17 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
      * stop their input when another window comes in front: tell the controller handler whether
      * the stream has input focus. That is this window's focus, or the external display control
      * activity's while the stream is driven from there (it forwards its input events here).
+     * On the Android XR stereo screen the app window is hidden by default and what its focus
+     * does there has not been established on a headset (docs/XR_STEREO.md), so that path
+     * always counts as focused: the drivers keep running there as they did before.
      */
     public void updateControllerFocus() {
         if (controllerHandler == null) {
             return;
         }
         ExternalDisplayControlActivity control = ExternalDisplayControlActivity.instance;
-        controllerHandler.setStreamFocus(hasWindowFocus() || (control != null && control.hasWindowFocus()));
+        controllerHandler.setStreamFocus(hasWindowFocus() || (control != null && control.hasWindowFocus())
+                || (streamContainer != null && streamContainer.isXrStereoInUse()));
     }
 
     // Round a measured display refresh rate to the nearest integer when it is within 0.05 Hz of

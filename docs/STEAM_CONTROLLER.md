@@ -374,7 +374,11 @@ stayed held, and the host's rumble kept playing.
 
 What counts as focus: the stream window's own focus, or the external display control activity's
 while the stream is driven from there (that activity holds the focus and forwards its input to
-the stream, so the stream window itself is unfocused for the whole session). The app has no
+the stream, so the stream window itself is unfocused for the whole session). On the Android XR
+stereo screen (`StreamContainer.isXrStereoInUse()`, from the request for Full Space on) the
+stream always counts as focused: the app window is hidden there by default and what its focus
+does in that mode has not been established on a headset (docs/XR_STEREO.md), so in that mode
+the drivers behave as before this change, the game menu included. The app has no
 "keep controller input in the background" setting, and this change adds none, so a Steam
 Controller now also stops in picture-in-picture and in split screen while the other app is
 focused, as an ordinary gamepad always did.
@@ -392,8 +396,9 @@ gates its controller input and pauses rumble while its stream is unfocused.
 To check on hardware: hold a button and a pad, open the game menu, and confirm in Steam's
 controller test that both release and nothing moves; close the menu with the finger still on the
 pad and confirm the pad and the button are back without lifting; rumble stops when the menu opens;
-on the Galaxy XR, confirm the stream panel keeps focus in normal play (if a mode leaves it
-unfocused, the Steam Controller would now go quiet there, as an ordinary gamepad does). The stream
+on the Galaxy XR, confirm the flat stream panel keeps focus in normal play (if it does not, the
+Steam Controller now goes quiet there, as an ordinary gamepad does; the stereo screen is exempt,
+see above). The stream
 log has a line for each change: `Steam Controller input released: the stream lost focus` and
 `Steam Controller input resumed: the stream has focus again`. Harness:
 `tools/regression/test_controller_focus.py`, plus the replay checks in `test_steam_usb.py` and
