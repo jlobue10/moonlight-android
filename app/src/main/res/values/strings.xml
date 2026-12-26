@@ -271,12 +271,12 @@
     <string name="steam_controller_grips_ds4">DualShock extras: L4 Share, R4 touchpad click, L5 L3, R5 R3</string>
     <string name="steam_controller_grips_off">Off</string>
     <string name="title_steam_controller_rumble_hold">Rumble hold limit</string>
-    <string name="summary_steam_controller_rumble_hold">How long a rumble keeps going when the host never sends \"motors off\". Some hosts drop that event for Steam\'s menu haptics on a DualSense, which left the pads buzzing until the next event. A game that holds one steady rumble longer than this is cut short.</string>
+    <string name="summary_steam_controller_rumble_hold">How long a rumble keeps going after the host\'s last rumble command. A host sends one only when the strength changes, so by default a rumble lasts until the host stops it (60 s at most). Some hosts never send \"motors off\" for Steam\'s menu haptics on a DualSense, which leaves the pads buzzing until the next event: choose a short limit there. A game that holds one steady rumble longer than the limit is cut short.</string>
     <string name="steam_controller_rumble_hold_250">0.25 s</string>
-    <string name="steam_controller_rumble_hold_500">0.5 s (default)</string>
+    <string name="steam_controller_rumble_hold_500">0.5 s</string>
     <string name="steam_controller_rumble_hold_1000">1 s</string>
     <string name="steam_controller_rumble_hold_2000">2 s</string>
-    <string name="steam_controller_rumble_hold_unlimited">Until the host says stop</string>
+    <string name="steam_controller_rumble_hold_unlimited">Until the host stops it (default)</string>
     <string name="title_steam_controller_rumble_method">Bluetooth rumble method</string>
     <string name="summary_steam_controller_rumble_method">How plain rumble from the host is driven over Bluetooth. The puck and USB cable use native USB rumble reports. The rumble command is the firmware\'s own motor drive; pulse trains are the earlier approach. Steam\'s own haptics on a Steam Controller host are replayed as sent either way.</string>
     <string name="steam_controller_rumble_method_rumble">Rumble command (default)</string>

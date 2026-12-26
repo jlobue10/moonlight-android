@@ -363,9 +363,11 @@ public class PadSmoothingRegression {
   final List<Touch> touches=Collections.synchronizedList(new ArrayList<>());
   final List<State> states=Collections.synchronizedList(new ArrayList<>());
   volatile Thread lastTouchThread;
-  public void reportControllerState(int id,int b,float lx,float ly,float rx,float ry,float lt,float rt){states.add(new State(b,Thread.currentThread(),lastTouchThread==Thread.currentThread()));}
+  /** Every packet in the order it was handed over: "S" a state ("Sa" with A held), "D1"/"M1"/"U1" a pad event on that touchpad. */
+  final List<String> order=Collections.synchronizedList(new ArrayList<>());
+  public void reportControllerState(int id,int b,float lx,float ly,float rx,float ry,float lt,float rt){order.add((b&ControllerPacket.A_FLAG)!=0?"Sa":"S");states.add(new State(b,Thread.currentThread(),lastTouchThread==Thread.currentThread()));}
   public void reportControllerMotion(int id,byte type,float x,float y,float z){}
-  public void reportControllerTouch(int id,byte pad,byte type,int pointer,float x,float y,float p){lastTouchThread=Thread.currentThread();touches.add(new Touch(pad,type,pointer,x));}
+  public void reportControllerTouch(int id,byte pad,byte type,int pointer,float x,float y,float p){order.add((type==MoonBridge.LI_TOUCH_EVENT_DOWN?"D":type==MoonBridge.LI_TOUCH_EVENT_UP?"U":"M")+pad);lastTouchThread=Thread.currentThread();touches.add(new Touch(pad,type,pointer,x));}
   public void deviceRemoved(AbstractController c){} public void deviceAdded(AbstractController c){}
   int count(byte type){int n=0;synchronized(touches){for(Touch t:touches)if(t.type==type)n++;}return n;}
  }
@@ -383,6 +385,15 @@ public class PadSmoothingRegression {
    int buttons=(rightTouched?1<<21:0)|(a?1:0);
    p[1]=(byte)buttons;p[2]=(byte)(buttons>>8);p[3]=(byte)(buttons>>16);p[4]=(byte)(buttons>>24);
    p[23]=(byte)rawX;p[24]=(byte)(rawX>>8);p[27]=0;p[28]=0x40;
+   handleState(p);
+  }
+  /** One 0x45 state report with both pads (each at its rawX when touched) and the A button. */
+  void pads(boolean leftTouched,int leftX,boolean rightTouched,int rightX,boolean a){
+   byte[] p=new byte[45];p[0]=(byte)seq++;
+   int buttons=(leftTouched?1<<25:0)|(rightTouched?1<<21:0)|(a?1:0);
+   p[1]=(byte)buttons;p[2]=(byte)(buttons>>8);p[3]=(byte)(buttons>>16);p[4]=(byte)(buttons>>24);
+   p[17]=(byte)leftX;p[18]=(byte)(leftX>>8);p[21]=0;p[22]=0x40;
+   p[23]=(byte)rightX;p[24]=(byte)(rightX>>8);p[27]=0;p[28]=0x40;
    handleState(p);
   }
   void linkLost(){releaseTouches();}
@@ -413,6 +424,32 @@ public class PadSmoothingRegression {
   d.state(true,0,true);d.state(true,500,false);
   boolean direct=r.states.size()==statesOff+2;synchronized(r.states){for(State st:r.states)direct&=st.thread==Thread.currentThread();}
   check(direct,"without pacing buttons are forwarded as they arrive, on the caller's thread");
+
+  // Off: the order inside one sample. The host makes a report of every packet, so a state sent
+  // ahead of the sample's pad MOVE or UP would be a report with the new buttons and the old pad.
+  r=new Recorder();d=new Probe(r,false);
+  d.pads(false,0,true,0,false);
+  check(r.order.equals(List.of("S","D1")),"without pacing the first report's state leaves ahead of the touch it comes with "+r.order);
+  r.order.clear();d.pads(false,0,true,1000,true);
+  check(r.order.equals(List.of("M1","Sa")),"a button change and a pad move in one sample leave as MOVE, then state "+r.order);
+  r.order.clear();d.pads(false,0,false,0,false);
+  check(r.order.equals(List.of("U1","S")),"a button change and a lift in one sample leave as UP, then state "+r.order);
+  r.order.clear();d.pads(false,0,true,2000,true);
+  check(r.order.equals(List.of("Sa","D1")),"a button change and a first touch in one sample leave as state, then DOWN "+r.order);
+  r.order.clear();d.pads(false,0,true,3000,true);d.pads(false,0,true,3000,false);d.pads(false,0,true,3000,false);
+  check(r.order.equals(List.of("M1","S")),"a pad-only sample is one MOVE, a state-only sample one state, an unchanged sample nothing "+r.order);
+  r.order.clear();d.pads(true,500,true,4000,true);
+  check(r.order.equals(List.of("M1","Sa","D0")),"one pad moving while the other is first touched: MOVE, state, DOWN "+r.order);
+  r.order.clear();d.pads(false,0,true,5000,false);
+  check(r.order.equals(List.of("U0","M1","S")),"one pad lifting while the other moves: UP and MOVE, then state "+r.order);
+  r.order.clear();d.pads(true,500,false,0,true);
+  check(r.order.equals(List.of("U1","Sa","D0")),"one pad lifting while the other is first touched: UP, state, DOWN "+r.order);
+  r.order.clear();d.linkLost();d.pads(true,500,false,0,true);
+  check(r.order.equals(List.of("U0","D0")),"after a link loss the held pad is a fresh DOWN, with no state when none changed "+r.order);
+  r=new Recorder();d=new Probe(r,true);
+  d.pads(true,0,true,0,false);r.order.clear();d.pads(true,1000,false,0,true);
+  check(r.order.equals(List.of("M0","U0","Sa"))&&r.touches.get(r.touches.size()-2).pointer==0&&r.touches.get(r.touches.size()-1).pointer==1,
+        "split pads keep the rule: both fingers of touchpad 0 ahead of the state "+r.order);
 
   // On, at a link that reports every 15 ms: let the interval settle, then swipe.
   final Recorder on=new Recorder();Probe s=new Probe(on,false,true);
@@ -495,6 +532,28 @@ public class PadSmoothingRegression {
   check(await(()->ann.count(DOWN)==2)&&ann.count(UP)==0,"after the announcement the held finger is a fresh DOWN, with no UP in between");
   a.state(false,0);
   check(await(()->ann.count(UP)==1),"and it is released normally");
+
+  // Focus regained: the handler cancelled every contact and sent a neutral state while the
+  // stream was unfocused, and dropped what this driver reported meanwhile.
+  final Recorder foc=new Recorder();Probe f=new Probe(foc,false,true);
+  for(int i=0;i<8;i++){f.state(false,0);sleep(15);}
+  f.state(true,0,true);
+  check(await(()->foc.count(DOWN)==1&&foc.states.size()>=2),"a touch and a held button are forwarded");
+  sleep(120);   // the finger rests: the cadence comes to rest and nothing is queued
+  int focStates=foc.states.size(),focTouches=foc.touches.size();
+  f.state(true,0,true);
+  check(foc.states.size()==focStates&&foc.touches.size()==focTouches,"an unchanged report forwards nothing");
+  f.requestInputReplay();
+  check(foc.states.size()==focStates&&foc.touches.size()==focTouches,"a replay request forwards nothing by itself");
+  f.state(true,0,true);
+  check(await(()->foc.count(DOWN)==2&&foc.states.size()==focStates+1)&&foc.count(UP)==0&&(foc.states.get(focStates).buttons&ControllerPacket.A_FLAG)!=0,
+        "after a focus regain the next report resends the held button and a fresh DOWN for the resting finger, with no UP in between");
+  sleep(120);
+  int focAfter=foc.states.size(),focDowns=foc.count(DOWN);
+  f.state(true,0,true);sleep(40);
+  check(foc.states.size()==focAfter&&foc.count(DOWN)==focDowns,"one replay per request");
+  f.state(false,0);
+  check(await(()->foc.count(UP)==1),"and the finger is released normally");
 
   // The diagnostics line names the pacing so a stream log shows it was active.
   final Recorder lg=new Recorder();Probe g=new Probe(lg,false,true);

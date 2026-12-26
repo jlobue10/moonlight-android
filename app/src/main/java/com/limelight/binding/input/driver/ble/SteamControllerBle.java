@@ -61,6 +61,10 @@ public class SteamControllerBle extends SteamControllerInput {
     // command, ... BE = 0x89), without the report id, as the notifications omit theirs. Firmware
     // that does not expose those falls back to what the first hardware test used: the first
     // writable characteristic in B5..BE and any full-size report on the 75..7A notify range.
+    // Only what this driver reads is subscribed (state, battery, acknowledgement): the rest of
+    // the notify range, which includes the lizard mode mouse (75) and keyboard (76) reports
+    // (Nightjar's reading of the service), is left alone, and stop() turns every subscription
+    // in the range off again (a bonded controller keeps them across connections).
     private static final long FEATURE_SHORT = 0x100f6c34L;
     private static final long STATE_45_SHORT = 0x100f6c7aL;
     private static final long STATE_47_SHORT = 0x100f6c7cL;
@@ -141,8 +145,6 @@ public class SteamControllerBle extends SteamControllerInput {
      */
     private static final int RUMBLE_REFRESH_MS = 100;
     private static final int RUMBLE_TRAIN_MS = 150;
-    /** Hold limit of 0 means "until the host says stop" (the pre-fork.14 behaviour). */
-    public static final int RUMBLE_HOLD_UNLIMITED = 0;
     /** Rumble methods (steam_controller_rumble_method preference). */
     public static final int RUMBLE_METHOD_RUMBLE_CMD = 0;
     public static final int RUMBLE_METHOD_PULSES = 1;
@@ -176,10 +178,21 @@ public class SteamControllerBle extends SteamControllerInput {
     private static final int MAX_PENDING_HOST_SETTINGS = 16;
     /** stop(): how long to wait for the restore writes to complete before closing anyway. */
     private static final long CLOSE_FALLBACK_MS = 400;
+    /** stop(): that much longer when notification subscriptions are turned off behind them. */
+    private static final long CLOSE_UNSUBSCRIBE_MS = 200;
+    // A subscription change the stack refuses is optional work: it is retried for this long
+    // and then dropped, never held against the link the way a refused command is.
+    private static final long SUBSCRIPTION_RETRY_MS = 250;
+    // Setup -> first state report. A link that stays silent this long with only the consumed
+    // characteristics subscribed gets the rest of the range subscribed as well, which is what
+    // every build up to 20.7.0 did from the start.
+    private static final long FIRST_STATE_REPORT_MS = 1000;
+    // Keep-alives in a row without a state report before the subscriptions are written again.
+    private static final int SILENT_KEEPALIVES = 2;
 
     private final Context context;
     private final BluetoothDevice device;
-    private final int rumbleHoldMs;
+    private final int rumbleHoldMs;   // the hold limit setting; 0 = until the host stops it (see rumbleHoldMs())
     private final int rumbleMethod;
     // Diagnostic haptic preferences: dB added to the host's 0x82 gain byte, percent applied to
     // the on-time of the host's 0x81 pulses, and the haptic master gain setting (0 = not written).
@@ -199,8 +212,19 @@ public class SteamControllerBle extends SteamControllerInput {
     private volatile BluetoothGattCharacteristic writeChar;
     private BluetoothGattCharacteristic batteryChar;
     private final ArrayDeque<BluetoothGattCharacteristic> pendingSubscriptions = new ArrayDeque<>();
+    // The notify characteristics this link turned on, in order, and the ones in the Valve
+    // notify range it left alone because nothing here reads them; guarded by this. stop()
+    // turns both lists off on the controller.
+    private final ArrayList<BluetoothGattCharacteristic> subscribedChars = new ArrayList<>();
+    private final ArrayList<BluetoothGattCharacteristic> unusedNotify = new ArrayList<>();
     private volatile BluetoothGattCharacteristic stateChar;
     private boolean stateSubscribed;
+    // Full-size state reports decoded on this link (non-zero: the selected characteristic
+    // delivers). Written on the binder thread; the count the last keep-alive saw and how many
+    // keep-alives have passed without a new one are guarded by this.
+    private volatile int stateReports;
+    private int keepAliveReports, silentKeepAlives;
+    private boolean resubscribeLogged;
     // The output report characteristics by (id - 0x80); guarded by this.
     private final BluetoothGattCharacteristic[] outputChars = new BluetoothGattCharacteristic[OUTPUT_REPORT_COUNT];
     // Per link and report id: the first write went with a response, so the firmware's verdict
@@ -276,6 +300,8 @@ public class SteamControllerBle extends SteamControllerInput {
         final boolean hostSettings;
         /** A readCharacteristic of ch for the reply to the command in bytes (written just before). */
         final boolean read;
+        /** Set for a subscription change: ch's client configuration descriptor, written with bytes. */
+        final BluetoothGattDescriptor cccd;
 
         Pending(BluetoothGattCharacteristic ch, byte[] bytes, boolean output) {
             this(ch, bytes, output, false, false);
@@ -286,11 +312,23 @@ public class SteamControllerBle extends SteamControllerInput {
         }
 
         Pending(BluetoothGattCharacteristic ch, byte[] bytes, boolean output, boolean hostSettings, boolean read) {
+            this(ch, bytes, output, hostSettings, read, null);
+        }
+
+        private Pending(BluetoothGattCharacteristic ch, byte[] bytes, boolean output, boolean hostSettings, boolean read,
+                        BluetoothGattDescriptor cccd) {
             this.ch = ch;
             this.bytes = bytes;
             this.output = output;
             this.hostSettings = hostSettings;
             this.read = read;
+            this.cccd = cccd;
+        }
+
+        /** Notifications of ch on or off, through the queue so it never overlaps another GATT operation. */
+        static Pending subscription(BluetoothGattCharacteristic ch, BluetoothGattDescriptor cccd, boolean on) {
+            return new Pending(ch, (on ? BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    : BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE).clone(), false, false, false, cccd);
         }
 
         int id() {
@@ -352,6 +390,54 @@ public class SteamControllerBle extends SteamControllerInput {
 
     private void disarmConnectWatchdog() {
         if (connectWatchdog != null) handler.removeCallbacks(connectWatchdog);
+    }
+
+    // Armed by onReady for a link that left part of the notify range unsubscribed and has not
+    // delivered a state report yet; one shot per link, disarmed when the link is retired. The
+    // controller stays announced either way: this only widens the subscriptions back to what
+    // builds up to 20.7.0 subscribed, so a controller that needed those still gets them.
+    private Runnable firstReportWatchdog;
+
+    private Runnable firstReportWatchdogFor(final BluetoothGatt armed) {
+        return () -> {
+            List<BluetoothGattCharacteristic> rest;
+            synchronized (this) {
+                if (gatt != armed || armed == null || stopped || closing || stateReports != 0 || unusedNotify.isEmpty()) {
+                    return;
+                }
+                rest = new ArrayList<>(unusedNotify);
+                unusedNotify.clear();
+                // stop() turns these off with the others.
+                subscribedChars.addAll(rest);
+            }
+            LimeLog.warning("Steam Controller BLE: no state report within " + FIRST_STATE_REPORT_MS
+                    + " ms of setup; subscribing to the other " + rest.size() + " notify characteristics as well");
+            for (BluetoothGattCharacteristic ch : rest) {
+                BluetoothGattDescriptor cccd = ch.getDescriptor(CCCD);
+                if (cccd != null) {
+                    // Through the queue: the setup writes and the keep-alive own the link by now.
+                    enqueue(Pending.subscription(ch, cccd, true));
+                } else {
+                    routeNotifications(armed, ch);
+                }
+            }
+        };
+    }
+
+    /** Local delivery of ch's notifications; a refusal only loses this optional subscription. */
+    @SuppressLint("MissingPermission")
+    private static void routeNotifications(BluetoothGatt g, BluetoothGattCharacteristic ch) {
+        try {
+            if (g.setCharacteristicNotification(ch, true)) {
+                return;
+            }
+        } catch (SecurityException | IllegalStateException ignored) {
+        }
+        LimeLog.warning("Steam Controller BLE: notifications of " + ch.getUuid() + " could not be routed");
+    }
+
+    private void disarmFirstReportWatchdog() {
+        if (firstReportWatchdog != null) handler.removeCallbacks(firstReportWatchdog);
     }
     // Rumble state; only touched on the handler thread.
     private float rumbleLow, rumbleHigh;
@@ -504,9 +590,48 @@ public class SteamControllerBle extends SteamControllerInput {
             // device's pointer (which the stream would forward as a second mouse).
             enqueueWrite(new byte[]{ID_CLEAR_DIGITAL_MAPPINGS, 0});
             enqueueWrite(linkSettings());
+            resubscribeIfSilent();
             handler.postDelayed(this, KEEPALIVE_INTERVAL_MS);
         }
     };
+
+    /**
+     * Once per keep-alive: the subscriptions are part of the setup too, and since stop() turns
+     * them off on the controller, an earlier stream's driver that stops late (its activity is
+     * destroyed after the next stream has started) turns off the ones this link depends on.
+     * The controller reports continuously, so a link whose state reports have stopped for
+     * {@link #SILENT_KEEPALIVES} keep-alives gets its subscriptions written again, with the
+     * same values, for as long as it stays silent.
+     */
+    private void resubscribeIfSilent() {
+        List<BluetoothGattCharacteristic> again;
+        boolean log;
+        synchronized (this) {
+            int reports = stateReports;
+            if (reports != keepAliveReports) {
+                keepAliveReports = reports;
+                silentKeepAlives = 0;
+                return;
+            }
+            if (++silentKeepAlives < SILENT_KEEPALIVES) {
+                return;
+            }
+            silentKeepAlives = 0;
+            again = new ArrayList<>(subscribedChars);
+            log = !resubscribeLogged && !again.isEmpty();
+            resubscribeLogged |= log;
+        }
+        if (log) {
+            LimeLog.warning("Steam Controller BLE: no state report for " + SILENT_KEEPALIVES * KEEPALIVE_INTERVAL_MS
+                    + " ms; writing this link's " + again.size() + " subscriptions again (logged once per link)");
+        }
+        for (BluetoothGattCharacteristic ch : again) {
+            BluetoothGattDescriptor cccd = ch.getDescriptor(CCCD);
+            if (cccd != null) {
+                enqueue(Pending.subscription(ch, cccd, true));
+            }
+        }
+    }
 
     public SteamControllerBle(int deviceId, UsbDriverListener listener, Context context,
                               BluetoothDevice device, boolean motionEnabled, boolean splitPads, int gripsMode,
@@ -612,6 +737,7 @@ public class SteamControllerBle extends SteamControllerInput {
     public void stop() {
         BluetoothGatt g;
         boolean restore, wasAnnounced;
+        int unsubscribes = 0;
         synchronized (this) {
             if (stopped) return;
             stopped = true;
@@ -634,6 +760,9 @@ public class SteamControllerBle extends SteamControllerInput {
                 writeQueue.add(motorsOff());
                 writeQueue.add(new Pending(writeChar, new byte[]{ID_SET_DEFAULT_DIGITAL_MAPPINGS, 0}, false));
                 writeQueue.add(new Pending(writeChar, new byte[]{ID_LOAD_DEFAULT_SETTINGS, 0}, false));
+                // Behind the restores, so they are never the ones a slow link runs out of
+                // time for: leave no notification of the Valve range switched on.
+                unsubscribes = queueUnsubscribes();
             }
             // Read under the lock: onReady announces under it against `stopped`, so no
             // announcement can land after this point.
@@ -646,13 +775,36 @@ public class SteamControllerBle extends SteamControllerInput {
         saveStickExtents();
         if (restore) {
             flushWrites();
-            handler.postDelayed(closeLink, CLOSE_FALLBACK_MS);
+            handler.postDelayed(closeLink, CLOSE_FALLBACK_MS + (unsubscribes > 0 ? CLOSE_UNSUBSCRIBE_MS : 0));
         } else {
             closeLink.run();
         }
         if (wasAnnounced) {
             notifyDeviceRemoved();
         }
+    }
+
+    /**
+     * Lock held, from stop(): queues a "notifications off" write for every characteristic this
+     * link subscribed, then for the rest of the Valve notify range (the ones a stop during
+     * setup had not reached yet, and the ones this driver leaves alone), which builds up to
+     * 20.7.0 subscribed and never turned off. A bonded controller keeps those settings across
+     * connections, lizard mode mouse and keyboard reports included, so they are cleared here
+     * rather than left to pile up. Returns how many writes were queued.
+     */
+    private int queueUnsubscribes() {
+        int queued = 0;
+        List<BluetoothGattCharacteristic> range = new ArrayList<>(subscribedChars);
+        range.addAll(pendingSubscriptions);
+        range.addAll(unusedNotify);
+        for (BluetoothGattCharacteristic ch : range) {
+            BluetoothGattDescriptor cccd = ch.getDescriptor(CCCD);
+            if (cccd != null) {
+                writeQueue.add(Pending.subscription(ch, cccd, false));
+                queued++;
+            }
+        }
+        return queued;
     }
 
     /** Drops the link once the restore writes are done (or given up on). */
@@ -774,7 +926,11 @@ public class SteamControllerBle extends SteamControllerInput {
             }
             synchronized (SteamControllerBle.this) {
                 pendingSubscriptions.clear();
+                subscribedChars.clear();
+                unusedNotify.clear();
                 stateSubscribed = false;
+                stateReports = keepAliveReports = silentKeepAlives = 0;
+                resubscribeLogged = false;
                 stateChar = null;
                 writeChar = null;
                 batteryChar = null;
@@ -830,9 +986,12 @@ public class SteamControllerBle extends SteamControllerInput {
                 if (stateChar == null && !otherNotify.isEmpty()) {
                     LimeLog.warning("Steam Controller BLE: no 0x45/0x47 input characteristic; decoding full-size reports from any notify characteristic");
                 }
-                // The selected state source is subscribed first, then battery, then the rest of
-                // the range: the extra characteristics only carry acknowledgements/pings, which
-                // the short-report log keeps visible for hardware diagnostics.
+                // Only what this driver reads is subscribed: the selected state source first,
+                // then battery, then the 0x44 haptic acknowledgements the 10 s summary counts.
+                // The rest of the range is left alone: nothing here reads it, it includes the
+                // lizard mode mouse (75) and keyboard (76) reports and the state layout that
+                // was not selected, and a bonded controller keeps every subscription across
+                // connections. stop() turns the whole range off again.
                 if (stateChar != null) {
                     pendingSubscriptions.add(stateChar);
                 }
@@ -841,9 +1000,22 @@ public class SteamControllerBle extends SteamControllerInput {
                     otherNotify.remove(batteryChar);
                     pendingSubscriptions.add(batteryChar);
                 }
-                pendingSubscriptions.addAll(otherNotify);
+                if (stateChar == null) {
+                    // No 0x45/0x47 characteristic: which of the range carries the state on such
+                    // firmware is not known, so all of it stays subscribed, as before.
+                    pendingSubscriptions.addAll(otherNotify);
+                } else {
+                    for (BluetoothGattCharacteristic ch : otherNotify) {
+                        if (shortUuid(ch.getUuid()) == PING_SHORT) {
+                            pendingSubscriptions.add(ch);
+                        } else {
+                            unusedNotify.add(ch);
+                        }
+                    }
+                }
             }
-            LimeLog.info("Steam Controller BLE: " + pendingSubscriptions.size() + " notify characteristics, command characteristic "
+            LimeLog.info("Steam Controller BLE: subscribing to " + pendingSubscriptions.size() + " of "
+                    + (pendingSubscriptions.size() + unusedNotify.size()) + " notify characteristics, command characteristic "
                     + (writeChar != null ? writeChar.getUuid() + " (properties 0x" + Integer.toHexString(writeChar.getProperties()) + ")" : "none"));
             LimeLog.info("Steam Controller BLE: state characteristic "
                     + (stateChar != null ? stateChar.getUuid() : "none (legacy range)"));
@@ -865,7 +1037,43 @@ public class SteamControllerBle extends SteamControllerInput {
 
         @Override
         public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor descriptor, int status) {
-            if (stopped || g != gatt) {
+            if (g != gatt) {
+                return;
+            }
+            Pending change = null;
+            boolean drained = false;
+            synchronized (SteamControllerBle.this) {
+                if (g != gatt) {
+                    return;
+                }
+                // A queued subscription change owns the write slot like a write does: free it
+                // and move the queue on, also while stop() drains it. (The setup subscriptions
+                // below do not go through the queue; nothing else uses the link during setup.)
+                if (inFlight != null && inFlight.cccd != null && inFlight.cccd == descriptor) {
+                    change = inFlight;
+                    inFlight = null;
+                    writeRejectedSinceMs = -1;
+                    disarmWriteWatchdog();
+                    writeBusy = false;
+                    if (stopped && !closing) {
+                        return;
+                    }
+                    drained = closing && writeQueue.isEmpty();
+                }
+            }
+            if (change != null) {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    // Optional either way: the link carries on (or closes) without it.
+                    LimeLog.warning("Steam Controller BLE: write failed, status " + status + describeCommand(change));
+                }
+                if (drained) {
+                    handler.post(closeLink);
+                    return;
+                }
+                flushWrites();
+                return;
+            }
+            if (stopped) {
                 return;
             }
             if (status != BluetoothGatt.GATT_SUCCESS) {
@@ -1072,6 +1280,7 @@ public class SteamControllerBle extends SteamControllerInput {
             } else if (data.length >= 45 && carriesState(ch)) {
                 // Notifications omit the HID report ID. Both layouts are 45 bytes:
                 // 0x47 adds a pad timestamp and shortens the IMU timestamp by two bytes.
+                stateReports = stateReports + 1;   // this thread is the only writer
                 handleState(data, 0, shortId == STATE_47_SHORT);
             } else if (shortReportsLogged < 5) {
                 // Unexpected characteristic or truncated state. Log the first few
@@ -1091,6 +1300,13 @@ public class SteamControllerBle extends SteamControllerInput {
         }
         if (ch == null) {
             return false;
+        }
+        synchronized (this) {
+            // Recorded before the write goes out: a stop() that lands while its completion is
+            // still outstanding turns this one off too.
+            if (g == gatt && !subscribedChars.contains(ch)) {
+                subscribedChars.add(ch);
+            }
         }
         if (!g.setCharacteristicNotification(ch, true)) {
             onLinkLost(g);
@@ -1174,6 +1390,16 @@ public class SteamControllerBle extends SteamControllerInput {
         handler.postDelayed(keepAlive, KEEPALIVE_INTERVAL_MS);
         handler.removeCallbacks(hapticStats);
         handler.postDelayed(hapticStats, HAPTIC_STATS_INTERVAL_MS);
+        synchronized (this) {
+            // The state characteristic was subscribed first, so its reports normally arrive
+            // while the other subscriptions complete. A link that has delivered none and left
+            // part of the range unsubscribed gets a moment, then the rest of the range.
+            disarmFirstReportWatchdog();
+            if (stateReports == 0 && !unusedNotify.isEmpty() && !stopped && g == gatt) {
+                firstReportWatchdog = firstReportWatchdogFor(g);
+                handler.postDelayed(firstReportWatchdog, FIRST_STATE_REPORT_MS);
+            }
+        }
         synchronized (this) {
             // Announce under the lock, against the stopped flag: a stop() landing between
             // the check on entry and here either sees `announced` and removes the context,
@@ -1264,7 +1490,12 @@ public class SteamControllerBle extends SteamControllerInput {
             writeChar = null;
             batteryChar = null;
             pendingSubscriptions.clear();
+            subscribedChars.clear();
+            unusedNotify.clear();
+            disarmFirstReportWatchdog();
             stateSubscribed = false;
+            stateReports = keepAliveReports = silentKeepAlives = 0;
+            resubscribeLogged = false;
             stateChar = null;
             Arrays.fill(outputChars, null);
             resetOutputState();
@@ -1308,6 +1539,9 @@ public class SteamControllerBle extends SteamControllerInput {
     private static String describeCommand(Pending p) {
         if (p == null || p.bytes.length == 0) {
             return "";
+        }
+        if (p.cccd != null) {
+            return " (notifications " + (p.bytes[0] != 0 ? "on" : "off") + " for " + p.ch.getUuid() + ")";
         }
         return (p.output ? " (output report 0x" : p.read ? " (reply to cmd 0x" : " (cmd 0x") + Integer.toHexString(p.id()) + ", "
                 + p.bytes.length + (p.output ? " bytes with id)" : " bytes)");
@@ -1555,6 +1789,14 @@ public class SteamControllerBle extends SteamControllerInput {
                     }
                 }
             }
+            if (p.cccd != null) {
+                // The same subscription change still waiting is enough.
+                for (Pending queued : writeQueue) {
+                    if (queued.cccd == p.cccd && queued.bytes[0] == p.bytes[0]) {
+                        return;
+                    }
+                }
+            }
             if (p.hostSettings) {
                 int count = 0;
                 Pending oldest = null;
@@ -1680,7 +1922,7 @@ public class SteamControllerBle extends SteamControllerInput {
             // reports the write complete, so the one-at-a-time pacing holds either way.
             boolean haptic = p.output || p.bytes[0] == ID_TRIGGER_RUMBLE_CMD || p.bytes[0] == ID_TRIGGER_HAPTIC_CMD
                     || p.bytes[0] == ID_TRIGGER_HAPTIC_PULSE;
-            noResponse = !p.read && (haptic || forceNoResponse) && !probe
+            noResponse = !p.read && p.cccd == null && (haptic || forceNoResponse) && !probe
                     && (p.ch.getProperties() & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0;
             // Binder can complete the write before writeCharacteristic returns.
             // Publish the report and its mode first so the callback owns both.
@@ -1693,6 +1935,13 @@ public class SteamControllerBle extends SteamControllerInput {
             if (p.read) {
                 // The reply to the command written just before, from the same characteristic.
                 accepted = g.readCharacteristic(ch);
+            } else if (p.cccd != null) {
+                // A subscription change: the descriptor write completes in onDescriptorWrite.
+                if (p.bytes[0] != 0) {
+                    routeNotifications(g, ch);
+                }
+                p.cccd.setValue(p.bytes);
+                accepted = g.writeDescriptor(p.cccd);
             } else {
                 ch.setWriteType(noResponse ? BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
                         : BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
@@ -1713,7 +1962,7 @@ public class SteamControllerBle extends SteamControllerInput {
         }
         // Refused: another GATT operation is outstanding (a read, a descriptor write) or
         // the link is going down. Put the command back at the head and try again shortly.
-        boolean expired;
+        boolean expired, dropped = false, drained = false;
         synchronized (this) {
             // A failed write may race link loss. Never put its command into a
             // replacement connection's queue or clear that connection's busy flag.
@@ -1723,9 +1972,30 @@ public class SteamControllerBle extends SteamControllerInput {
             long now = SystemClock.uptimeMillis();
             if (writeRejectedSinceMs < 0) writeRejectedSinceMs = now;
             expired = now - writeRejectedSinceMs >= WRITE_WATCHDOG_MS;
-            writeQueue.addFirst(p);
+            if (p.cccd != null && now - writeRejectedSinceMs >= SUBSCRIPTION_RETRY_MS) {
+                // A subscription change is optional work: it is dropped, with the ones queued
+                // behind it (a stack that refuses one refuses them all), and the refusals it
+                // met are not held against the link or the writes still queued.
+                dropped = true;
+                expired = false;
+                writeRejectedSinceMs = -1;
+                writeQueue.removeIf(queued -> queued.cccd != null);
+                drained = closing && writeQueue.isEmpty();
+            } else {
+                writeQueue.addFirst(p);
+            }
         }
         handler.removeCallbacks(retryFlush);
+        if (dropped) {
+            LimeLog.warning("Steam Controller BLE: the stack keeps refusing subscription changes; dropped" + describeCommand(p)
+                    + " and any queued behind it");
+            if (drained) {
+                handler.post(closeLink);
+            } else {
+                handler.post(retryFlush);
+            }
+            return;
+        }
         if (expired) {
             LimeLog.warning("Steam Controller BLE: writes keep being rejected; recycling the link");
             if (closing) closeLink.run();
@@ -1760,11 +2030,12 @@ public class SteamControllerBle extends SteamControllerInput {
                 return;
             }
             rumbleReport = null;
-            // Every host update, even a repeat of the same value, restarts the hold window. Hosts
-            // that forward Steam's UI haptics on a DualSense have been seen to never send the
-            // matching "motors off", so without a limit the pads would buzz until the next event.
-            rumbleDeadline = rumbleHoldMs == RUMBLE_HOLD_UNLIMITED
-                    ? Long.MAX_VALUE : SystemClock.uptimeMillis() + rumbleHoldMs;
+            // Every host update, even a repeat of the same value, restarts the hold window. A
+            // host sends an ordinary rumble only when its value changes, so without a chosen
+            // limit it is re-sent until the host's zero, RUMBLE_LIMIT_MS at most. The limit is
+            // for hosts that forward Steam's UI haptics on a DualSense and have been seen to
+            // never send the matching "motors off": there the pads buzz until the next event.
+            rumbleDeadline = SystemClock.uptimeMillis() + rumbleHoldMs(rumbleHoldMs, true);
             rumbleActive = true;
             rumbleRefresh.run();
         });
@@ -1987,8 +2258,8 @@ public class SteamControllerBle extends SteamControllerInput {
             long now = SystemClock.uptimeMillis();
             boolean chainRunning = rumbleActive && rumbleReport != null;
             rumbleReport = r;
-            rumbleDeadline = rumbleHoldMs == RUMBLE_HOLD_UNLIMITED
-                    ? Long.MAX_VALUE : now + rumbleHoldMs;
+            // Steam sends its own 0x80 again while its rumble lasts: the short hold stays.
+            rumbleDeadline = now + rumbleHoldMs(rumbleHoldMs, false);
             rumbleActive = true;
             if (chainRunning && now - lastRumbleWriteMs < RUMBLE_CMD_MIN_GAP_MS) {
                 // Steam re-sends every 40-50 ms itself; writing on every one of those

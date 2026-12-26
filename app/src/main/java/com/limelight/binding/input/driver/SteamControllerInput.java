@@ -19,6 +19,19 @@ public abstract class SteamControllerInput extends AbstractController {
     public static final int GRIPS_PADDLES = 0;
     public static final int GRIPS_DS4 = 1;
     public static final int GRIPS_OFF = 2;
+    /**
+     * How long an ordinary rumble (the host's low and high motor values) is kept going without
+     * another word from the host when no hold limit is chosen. Hosts send it only when the value
+     * changes, so it has to last until their zero; a host that falls silent never sends that
+     * zero. 60 s is what ControllerHandler gives every other controller's vibration.
+     */
+    public static final int RUMBLE_LIMIT_MS = 60_000;
+    /**
+     * The same for one of Steam's own 0x80 rumble reports (LI_CCAP_STEAM_HAPTIC). Steam sends
+     * those again every 40 to 50 ms for as long as its rumble lasts, so a short hold loses
+     * nothing and a lost zero is over quickly.
+     */
+    public static final int STEAM_RUMBLE_HOLD_MS = 500;
     protected final boolean motionEnabled;
     protected final boolean splitPads;
     private final int gripsMode;
@@ -165,6 +178,9 @@ public abstract class SteamControllerInput extends AbstractController {
     }
     // The link's state-report interval, smoothed (reports arrive whether or not anything moved).
     private long stateIntervalNs, lastStateNs;
+    // Set by the listener when the stream regains input focus (any thread), taken by the link
+    // thread with its next state report: see requestInputReplay().
+    private volatile boolean inputReplayRequested;
 
     protected SteamControllerInput(int deviceId, UsbDriverListener listener, int productId,
                                    Context context, String calibrationKey, String transportName,
@@ -194,6 +210,19 @@ public abstract class SteamControllerInput extends AbstractController {
                 | MoonBridge.LI_CCAP_STEAM_HAPTIC | MoonBridge.LI_CCAP_SC26_BUTTONS | MoonBridge.LI_CCAP_STEAM_ATTRIBUTES
                 | (motionEnabled ? (MoonBridge.LI_CCAP_GYRO | MoonBridge.LI_CCAP_ACCEL) : 0));
         supportedButtonFlags = SUPPORTED_BUTTONS;
+    }
+
+    /**
+     * How long a rumble is re-sent to the controller after the host's last word on it.
+     *
+     * @param holdLimitMs the "Rumble hold limit" setting; 0 = until the host stops it
+     * @param ordinary    the host's plain rumble, not one of Steam's own 0x80 reports
+     */
+    protected static int rumbleHoldMs(int holdLimitMs, boolean ordinary) {
+        if (holdLimitMs > 0) {
+            return holdLimitMs;
+        }
+        return ordinary ? RUMBLE_LIMIT_MS : STEAM_RUMBLE_HOLD_MS;
     }
 
     /** Sends an UP for every pad touch the host still thinks is down; both transports call this on link loss. */
@@ -368,6 +397,19 @@ public abstract class SteamControllerInput extends AbstractController {
     }
 
     /**
+     * The listener dropped this controller's reports while the stream was unfocused, after
+     * sending the host a neutral state and cancelling every pad contact. The next state report
+     * resends the state and a DOWN for every finger still resting on a pad (held across the
+     * change or put down meanwhile); the motion sample goes out with every report anyway.
+     * Lock-free, like the desktop client's requestInputReset(): the listener calls this under
+     * its own lock, which this driver's link thread may be waiting for.
+     */
+    @Override
+    public void requestInputReplay() {
+        inputReplayRequested = true;
+    }
+
+    /**
      * Forgets the pad touches without sending an UP: for touches the host never saw go down
      * (reports decoded before the controller was announced), so the next report sends a DOWN.
      */
@@ -405,6 +447,13 @@ public abstract class SteamControllerInput extends AbstractController {
     protected void handleState(byte[] p, int offset, boolean timestampedPads) {
         if (p.length - offset < 45) {
             return;
+        }
+        if (inputReplayRequested) {
+            // Focus is back: the host holds a neutral state and no contact, whatever this
+            // driver last reported. Forget both, so this report sends them again.
+            inputReplayRequested = false;
+            reportedStateValid = false;
+            forgetTouches();
         }
         int buttons = u32(p, offset + 1);
         stickLogButtonsSeen |= buttons;
@@ -476,12 +525,11 @@ public abstract class SteamControllerInput extends AbstractController {
         // The firmware streams at 250 Hz whether or not anything moved. An unchanged
         // state would still cost the handler's aggregation pass, a JNI call and a reliable
         // ENet packet (plus its ACK) each time; the host keeps the last state on its own.
-        if (reportedStateValid && buttonFlags == reportedButtonFlags
+        boolean stateChanged = !(reportedStateValid && buttonFlags == reportedButtonFlags
                 && leftTrigger == reportedLeftTrigger && rightTrigger == reportedRightTrigger
                 && leftStickX == reportedLeftStickX && leftStickY == reportedLeftStickY
-                && rightStickX == reportedRightStickX && rightStickY == reportedRightStickY) {
-            // unchanged
-        } else {
+                && rightStickX == reportedRightStickX && rightStickY == reportedRightStickY);
+        if (stateChanged) {
             reportedStateValid = true;
             reportedButtonFlags = buttonFlags;
             reportedLeftTrigger = leftTrigger;
@@ -490,7 +538,11 @@ public abstract class SteamControllerInput extends AbstractController {
             reportedLeftStickY = leftStickY;
             reportedRightStickX = rightStickX;
             reportedRightStickY = rightStickY;
-            reportInput();
+            // With pad pacing the state leaves here: reportInput() queues it behind the worker's
+            // pad packets by itself. Without pacing it leaves between the pads, further down.
+            if (padSmoother != null) {
+                reportInput();
+            }
         }
 
         // Touchpads: normalised 0..1 with (0,0) top-left, as SDL does; pressure 0..1
@@ -509,8 +561,27 @@ public abstract class SteamControllerInput extends AbstractController {
             }
         }
         lastStateNs = nowNs;
-        leftPadTouched = updatePad((byte) 0, leftPadTouched, lTouch, s16(p, offset + 17 + (timestampedPads ? 2 : 0)), s16(p, offset + 19 + (timestampedPads ? 2 : 0)), u16(p, offset + 21 + (timestampedPads ? 2 : 0)), nowNs);
-        rightPadTouched = updatePad((byte) 1, rightPadTouched, rTouch, s16(p, offset + 23 + (timestampedPads ? 2 : 0)), s16(p, offset + 25 + (timestampedPads ? 2 : 0)), u16(p, offset + 27 + (timestampedPads ? 2 : 0)), nowNs);
+        // Samples forwarded as they arrive (cable, puck, Bluetooth without pad pacing): the host
+        // turns every packet into a report of its own, so a state sent ahead of this sample's pad
+        // MOVE or UP gives a report with the new buttons and the old pad position, and the whole
+        // pad step follows some tens of microseconds later, which Steam reads as a huge speed.
+        // A pad's MOVE or UP therefore goes ahead of the state. A first touch (DOWN) goes behind
+        // it, and the pad only counts as touched once that DOWN is sent. (The rule is Nightjar's,
+        // AbstractSteamController2026Driver.handleInputPayload.) With pad pacing the worker
+        // orders the packets and the state has left above.
+        int padAt = offset + 17 + (timestampedPads ? 2 : 0);
+        short lX = s16(p, padAt), lY = s16(p, padAt + 2), rX = s16(p, padAt + 6), rY = s16(p, padAt + 8);
+        int lPressure = u16(p, padAt + 4), rPressure = u16(p, padAt + 10);
+        boolean padsAroundState = padSmoother == null;
+        boolean lDown = padsAroundState && lTouch && !leftPadTouched;
+        boolean rDown = padsAroundState && rTouch && !rightPadTouched;
+        if (!lDown) leftPadTouched = updatePad((byte) 0, leftPadTouched, lTouch, lX, lY, lPressure, nowNs);
+        if (!rDown) rightPadTouched = updatePad((byte) 1, rightPadTouched, rTouch, rX, rY, rPressure, nowNs);
+        if (padsAroundState && stateChanged) {
+            reportInput();
+        }
+        if (lDown) leftPadTouched = updatePad((byte) 0, false, true, lX, lY, lPressure, nowNs);
+        if (rDown) rightPadTouched = updatePad((byte) 1, false, true, rX, rY, rPressure, nowNs);
         trackPads();
 
         if (motionEnabled) {

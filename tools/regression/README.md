@@ -33,6 +33,13 @@ boundaries. See each script for the exact boundary being replaced.
   publishing before stop cleans up. `--baseline` reads HEAD.
 - `test_controller_feedback_stop.py`: admitted rumble, Steam haptics/settings, sensor
   configuration and LED scheduling finish before stop cleans up device resources.
+- `test_controller_focus.py`: stream focus for the in-app Steam Controller drivers; the
+  production input class reporting into the production handler methods. Losing focus sends
+  a neutral state, cancels both pads' contacts, zeroes the gyro and stops the motors, behind
+  any report in flight; nothing is forwarded or played while unfocused; the first report
+  after the regain resends the held state and a DOWN for a resting finger (with and without
+  pad pacing); other driver-fed controllers are unaffected; the external display control
+  activity's focus counts as the stream's. Window focus itself needs a device.
 - `test_controller_motion.py`: actual motion rate handling; SensorManager cap, driver-fed
   250 Hz, burst-tolerant decimation with the production constants.
 - `test_steam_pad_smoothing.py`: Bluetooth trackpad pacing; the planner in virtual
@@ -40,10 +47,15 @@ boundaries. See each script for the exact boundary being replaced.
   wake-up and what it costs, a late wake-up before a lift, stalls, rest, late, early
   and doubled samples, buttons behind a pad packet, backlog, release) and
   the production input class with its worker thread (order of pad events and button
-  states, link loss, announcement).
+  states, link loss, announcement) and without pacing (a pad's MOVE or UP ahead of
+  the sample's state, a DOWN behind it; also in `test_steam_usb.py` for the cable
+  and the puck and in `test_steam_ble.py` for an unpaced notification).
 - `test_steam_ble.py`: actual BLE driver; queue limits, stale callbacks,
   disconnected rumble, subscription failures, write timeout recovery, and first
   state delivery across announcement/reconnect while deduplicating live packets.
+  Notification hygiene: only state, battery and acknowledgement are subscribed,
+  the fallback to the whole range, the "notifications off" writes at stop and
+  their order, refused subscription writes, and the keep-alive rewrite.
 - `test_jni_frame_buffer.py`: actual JNI setup, growth and cleanup methods with
   allocation failure injection; local/global reference ownership and retry after
   failed growth. PyroWave frames: whole delivery with the per-packet map (lost

@@ -195,6 +195,14 @@ public class StreamContainer extends FrameLayout implements SurfaceHolder.Callba
         });
     }
 
+    /**
+     * True while the Android XR stereo path is in use: from the request for Full Space until it
+     * is torn down or falls back to the flat view (so also while the screen is not up yet).
+     */
+    public boolean isXrStereoInUse() {
+        return xrStereo && xrPresenter != null;
+    }
+
     /** True while the stream is shown on the Android XR stereo screen. */
     public boolean isXrStereoActive() {
         return xrStereo && xrPresenter != null && xrPresenter.isShowing();

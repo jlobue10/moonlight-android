@@ -123,6 +123,14 @@ public abstract class AbstractController {
     public void steamSettings(byte command, byte[] triples) {
     }
 
+    /**
+     * The listener dropped this controller's reports for a while (the stream was unfocused) and
+     * released its input on the host: resend the current state with the next report. Only the
+     * Steam Controller drivers are held back this way; the others have nothing to replay.
+     */
+    public void requestInputReplay() {
+    }
+
     protected void notifyDeviceRemoved() {
         listener.deviceRemoved(this);
     }

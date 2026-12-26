@@ -66,15 +66,24 @@ public class UsbRegression {
  static void realUnit(UsbDeviceConnection io){io.replies.put(0x83,hex("01831e010213000002000000000a2ef9d26804e3854d6a094a0000000ba00f0000"));io.replies.put(0xF200,hex("01f22900e3854d6a4a0000003236653166376566313935350000000046584139393632343033373837000000"));io.replies.put(0xAE01,hex("01ae140146584139393632343033373837000000000000"));io.replies.put(0xAE00,hex("01ae14004d584132473632333036354434000000000000"));}
  static class Events implements UsbDriverListener {
   List<Integer> added=new java.util.concurrent.CopyOnWriteArrayList<>(),removed=new java.util.concurrent.CopyOnWriteArrayList<>();List<float[]> touch=new ArrayList<>(),motion=new ArrayList<>();int states,flags,battery=-1,percent=-1;float lx,ly,lt,rt;
-  public void reportControllerState(int i,int f,float x,float y,float rx,float ry,float l,float r){states++;flags=f;lx=x;ly=y;lt=l;rt=r;}
+  // Every packet in the order it was handed over: "S" a state ("Sa" with A held), "D1"/"M1"/"U1" a pad event on that touchpad.
+  List<String> order=new java.util.concurrent.CopyOnWriteArrayList<>();
+  public void reportControllerState(int i,int f,float x,float y,float rx,float ry,float l,float r){order.add((f&ControllerPacket.A_FLAG)!=0?"Sa":"S");states++;flags=f;lx=x;ly=y;lt=l;rt=r;}
   public void reportControllerMotion(int i,byte t,float x,float y,float z){motion.add(new float[]{i,t,x,y,z});}
-  public void reportControllerTouch(int i,byte pad,byte event,int ptr,float x,float y,float p){touch.add(new float[]{i,pad,event,ptr,x,y,p});}
+  public void reportControllerTouch(int i,byte pad,byte event,int ptr,float x,float y,float p){order.add((event==MoonBridge.LI_TOUCH_EVENT_DOWN?"D":event==MoonBridge.LI_TOUCH_EVENT_UP?"U":"M")+pad);touch.add(new float[]{i,pad,event,ptr,x,y,p});}
   public void reportControllerBattery(int i,byte s,byte p){battery=s;percent=p&255;}
   List<SteamControllerAttributes> attrs=new java.util.concurrent.CopyOnWriteArrayList<>();
   public void reportControllerSteamAttributes(int i,SteamControllerAttributes a){attrs.add(a);}
   public void deviceAdded(AbstractController c){added.add(c.getControllerId());}public void deviceRemoved(AbstractController c){removed.add(c.getControllerId());}
  }
- static SteamControllerUsb make(UsbDevice d,UsbDeviceConnection c,Events e){return new SteamControllerUsb(d,c,100,new UsbServiceRelay(e),new Context(),true,false,SteamControllerInput.GRIPS_PADDLES,500,false);}
+ static SteamControllerUsb make(UsbDevice d,UsbDeviceConnection c,Events e){return make(d,c,e,500);}
+ static SteamControllerUsb make(UsbDevice d,UsbDeviceConnection c,Events e,int holdMs){return new SteamControllerUsb(d,c,100,new UsbServiceRelay(e),new Context(),true,false,SteamControllerInput.GRIPS_PADDLES,holdMs,false);}
+ // The "Rumble hold limit" a fresh install runs with: the setting's default, read from preferences.xml by the script.
+ static final int DEFAULT_HOLD=@DEFAULT_HOLD@;
+ /** Lets virtual time pass in 40 ms steps while the controller keeps reporting (a silent slot expires after 3 s). */
+ static void pass(Object s,long ms)throws Exception{for(long t=0;t<ms;t+=40){SystemClock.now+=40;input(s,state(0x42),54);Handler.runReady();}}
+ /** 0x80 rumble reports written to a slot's endpoint: with the motors on, or motors off. */
+ static long rumbleWrites(UsbDeviceConnection io,int ep,boolean on){return io.tx.stream().filter(t->t.endpoint==ep&&t.data.length==10&&t.data[0]==(byte)0x80&&((t.data[4]|t.data[5]|t.data[7]|t.data[8])!=0)==on).count();}
  static byte[] state(int id){byte[] r=new byte[id==0x42?54:46];r[0]=(byte)id;r[1]=3;int buttons=1|(1<<6)|(1<<7)|(1<<14)|(1<<20)|(1<<21)|(1<<25)|(1<<28)|(1<<29);for(int i=0;i<4;i++)r[i+2]=(byte)(buttons>>(8*i));
   put16(r,6,32767);put16(r,8,16384);put16(r,10,16384);put16(r,12,-16384);put16(r,14,-32767);put16(r,16,32767);
   int p=id==0x47?20:18;if(id==0x47)put16(r,18,0xabcd);put16(r,p,-16384);put16(r,p+2,16384);put16(r,p+4,16384);put16(r,p+6,16384);put16(r,p+8,-16384);put16(r,p+10,8192);
@@ -130,6 +139,13 @@ public class UsbRegression {
   int statesBeforeReplay=e.states,touchesBeforeReplay=e.touch.size();input(s5,state(0x42),54);Handler.runReady();
   check(e.states==statesBeforeReplay+1&&e.touch.size()==touchesBeforeReplay+2,"listener attachment still resets input deduplication and replays held touches");
   check(io.gets.size()==readsBeforeReplay,"listener attachment preserves the one-query-per-link attribute budget");
+  // Stream focus regained: the handler released this controller on the host while it was unfocused and asks for a replay.
+  int statesBeforeFocus=e.states,touchesBeforeFocus=e.touch.size();((AbstractController)s5).requestInputReplay();
+  check(e.states==statesBeforeFocus&&e.touch.size()==touchesBeforeFocus,"a replay request sends nothing by itself (it may be made under the listener's lock)");
+  input(s5,state(0x42),54);
+  check(e.states==statesBeforeFocus+1&&e.touch.size()==touchesBeforeFocus+2&&e.touch.get(touchesBeforeFocus)[2]==MoonBridge.LI_TOUCH_EVENT_DOWN&&e.touch.get(touchesBeforeFocus+1)[2]==MoonBridge.LI_TOUCH_EVENT_DOWN&&e.touch.get(touchesBeforeFocus)[1]!=e.touch.get(touchesBeforeFocus+1)[1],
+   "after a focus regain the next report resends the unchanged state and a DOWN for the finger resting on each pad");
+  input(s5,state(0x42),54);check(e.states==statesBeforeFocus+1&&e.touch.size()==touchesBeforeFocus+2,"one replay per request: the following unchanged report is deduplicated again");
   byte[] battery=new byte[15];battery[0]=0x43;battery[1]=4;battery[2]=100;input(s5,battery,14);check(e.battery==-1,"truncated battery report is ignored");input(s5,battery,15);check(e.battery==MoonBridge.LI_BATTERY_STATE_FULL&&e.percent==100,"battery state and level are forwarded");
   AbstractController c5=(AbstractController)s5;io.tx.clear();for(int id=0x80;id<=0x85;id++){int n=new int[]{10,8,4,10,9,4}[id-0x80];byte[] r=new byte[n];r[0]=(byte)id;r[1]=1;if(id==0x81)r[6]=1;c5.steamHaptic(r);Handler.runReady();check(io.tx.get(io.tx.size()-1).endpoint==5&&Arrays.equals(io.tx.get(io.tx.size()-1).data,r),"native haptic report "+Integer.toHexString(id)+" reaches only its slot unchanged");}
   int sent=io.tx.size();c5.steamHaptic(new byte[]{(byte)0x81,1});c5.steamHaptic(new byte[64]);for(int side=3;side<256;side++)c5.steamHaptic(pulse(side,0));Handler.runReady();check(io.tx.size()==sent,"invalid haptic IDs, lengths and sides cause no USB writes");
@@ -184,11 +200,63 @@ public class UsbRegression {
   check(recoverEvents.attrs.size()==1&&recoverIo.gets.size()==4&&((AbstractController)recoverSlot).getSteamAttributes()==recoverEvents.attrs.get(0),"the first successful keep-alive after setup failure reads and forwards attributes");
   int recoveredReads=recoverIo.gets.size();SystemClock.now+=1000;Handler.runReady();
   check(recoverIo.gets.size()==recoveredReads,"later successful keep-alives do not repeat the attribute queries");close(recover);
+  // The order inside one sample, on the cable (0x42) and the puck (timestamped 0x47). The host makes
+  // a report of every packet: a pad's MOVE or UP must leave ahead of the sample's state, a DOWN behind it.
+  for(int id:new int[]{0x42,0x47}){
+   String link=id==0x42?"cable 0x42":"puck 0x47";int n=id==0x42?54:46,pad=id==0x47?20:18;
+   UsbDeviceConnection orderIo=new UsbDeviceConnection();Events oe=new Events();SteamControllerUsb od=make(id==0x42?wired:new UsbDevice(),orderIo,oe);od.start();Object os=slot(od,id==0x42?0:2);
+   byte[] r=state(id);input(os,r,n);Handler.runReady();
+   check(oe.order.equals(List.of("Sa","D0","D1")),link+": the first report's state leaves ahead of the touches it comes with "+oe.order);
+   oe.order.clear();r[2]^=1;put16(r,pad+6,20000);input(os,r,n);
+   check(oe.order.equals(List.of("M1","S")),link+": a button change and a pad move in one sample leave as MOVE, then state "+oe.order);
+   oe.order.clear();r[2]^=1;r[4]&=~(1<<5);input(os,r,n);
+   check(oe.order.equals(List.of("U1","Sa")),link+": a button change and a lift in one sample leave as UP, then state "+oe.order);
+   oe.order.clear();r[2]^=1;r[4]|=1<<5;put16(r,pad,-20000);input(os,r,n);
+   check(oe.order.equals(List.of("M0","S","D1")),link+": a button change, a move on one pad and a first touch on the other leave as MOVE, state, DOWN "+oe.order);
+   oe.order.clear();put16(r,pad,-10000);input(os,r,n);r[2]^=1;input(os,r,n);input(os,r,n);
+   check(oe.order.equals(List.of("M0","Sa")),link+": a pad-only sample is one MOVE, a state-only sample one state, an unchanged sample nothing "+oe.order);
+   close(od);
+  }
   // The actual service forwarders must tolerate an unbound listener and deliver to its replacement.
   UsbServiceRelay relay=new UsbServiceRelay(null);SteamControllerAttributes forwarded=new SteamControllerAttributes(MoonBridge.LI_SCATTR_TRANSPORT_USB);
   relay.reportControllerSteamAttributes(100,forwarded);relay.listener=recoverEvents;int forwardedBefore=recoverEvents.attrs.size();
   relay.reportControllerSteamAttributes(100,forwarded);
   check(recoverEvents.attrs.size()==forwardedBefore+1&&recoverEvents.attrs.get(forwardedBefore)==forwarded,"the USB service delivers late attributes to the current listener and safely ignores an absent listener");
+  // An ordinary rumble (the host's motor values) arrives once and lasts until the host's zero. The hold
+  // limit a fresh install runs with must not cut it short; a host that falls silent is cut off after 60 s.
+  {UsbDeviceConnection ri=new UsbDeviceConnection();Events re=new Events();SteamControllerUsb rd=make(new UsbDevice(),ri,re,DEFAULT_HOLD);rd.start();Object rs=slot(rd,2);AbstractController rc=(AbstractController)rs;
+   input(rs,state(0x42),54);Handler.runReady();ri.tx.clear();
+   rc.rumble((short)1234,(short)5678);Handler.runReady();pass(rs,2000);
+   long on=rumbleWrites(ri,2,true);pass(rs,80);
+   check(on>=45&&rumbleWrites(ri,2,true)>on&&rumbleWrites(ri,2,false)==0,"default hold limit ("+DEFAULT_HOLD+"): one ordinary rumble command is still re-sent every 40 ms after 2 s, with no motors off ("+on+" writes in 2 s)");
+   rc.rumble((short)0,(short)0);Handler.runReady();on=rumbleWrites(ri,2,true);
+   boolean off=rumbleWrites(ri,2,false)==1;pass(rs,400);
+   check(off&&rumbleWrites(ri,2,true)==on&&rumbleWrites(ri,2,false)==1,"the host's zero stops an ordinary rumble at once: one motors off and no further re-send");
+   ri.tx.clear();rc.rumble((short)1234,(short)5678);Handler.runReady();pass(rs,59_800);
+   on=rumbleWrites(ri,2,true);pass(rs,80);
+   boolean alive=rumbleWrites(ri,2,true)>on&&rumbleWrites(ri,2,false)==0;
+   pass(rs,400);on=rumbleWrites(ri,2,true);pass(rs,400);
+   check(alive&&rumbleWrites(ri,2,false)==1&&rumbleWrites(ri,2,true)==on,"default hold limit: a host that falls silent is re-sent for 60 s (still at 59.9 s), then one motors off ends it");
+   // Steam's own 0x80 report is not an ordinary rumble: Steam sends it again while its rumble lasts.
+   byte[] steamRumble={(byte)0x80,0,0,0,0x10,0x27,0,0x10,0x27,0};
+   ri.tx.clear();rc.steamHaptic(steamRumble);Handler.runReady();pass(rs,400);
+   boolean held=rumbleWrites(ri,2,true)>=9&&rumbleWrites(ri,2,false)==0;pass(rs,200);on=rumbleWrites(ri,2,true);pass(rs,400);
+   check(held&&rumbleWrites(ri,2,false)==1&&rumbleWrites(ri,2,true)==on,"default hold limit: one of Steam's own 0x80 reports is held 0.5 s as before, then motors off");
+   ri.tx.clear();for(int i=0;i<50;i++){rc.steamHaptic(steamRumble);Handler.runReady();pass(rs,40);}
+   boolean steady=rumbleWrites(ri,2,false)==0&&rumbleWrites(ri,2,true)>=50;
+   rc.steamHaptic(new byte[]{(byte)0x80,0,0,0,0,0,0,0,0,0});Handler.runReady();on=rumbleWrites(ri,2,true);pass(rs,400);
+   check(steady&&rumbleWrites(ri,2,false)==1&&rumbleWrites(ri,2,true)==on,"Steam's 0x80 sent again every 40 ms for 2 s is never interrupted, and Steam's zero stops it at once");
+   ri.tx.clear();rc.rumble((short)1234,(short)5678);Handler.runReady();pass(rs,1000);close(rd);on=rumbleWrites(ri,2,true);SystemClock.now+=400;Handler.runReady();
+   check(ri.tx.stream().anyMatch(t->t.endpoint==2&&t.data.length==10&&t.data[0]==(byte)0x80&&(t.data[4]|t.data[5]|t.data[7]|t.data[8])==0)&&rumbleWrites(ri,2,true)==on,"the end of the stream stops an ordinary rumble that was still running");}
+  // A chosen hold limit still ends both kinds, for hosts that never send the zero.
+  {UsbDeviceConnection ri=new UsbDeviceConnection();Events re=new Events();SteamControllerUsb rd=make(new UsbDevice(),ri,re,2000);rd.start();Object rs=slot(rd,2);AbstractController rc=(AbstractController)rs;
+   input(rs,state(0x42),54);Handler.runReady();ri.tx.clear();
+   rc.rumble((short)1234,(short)5678);Handler.runReady();pass(rs,1900);
+   boolean alive=rumbleWrites(ri,2,false)==0;pass(rs,200);long on=rumbleWrites(ri,2,true);pass(rs,400);
+   check(alive&&rumbleWrites(ri,2,false)==1&&rumbleWrites(ri,2,true)==on,"a chosen hold limit of 2 s ends an ordinary rumble after 2 s");
+   ri.tx.clear();rc.steamHaptic(new byte[]{(byte)0x80,0,0,0,0x10,0x27,0,0x10,0x27,0});Handler.runReady();pass(rs,1900);
+   alive=rumbleWrites(ri,2,false)==0;pass(rs,200);on=rumbleWrites(ri,2,true);pass(rs,400);
+   check(alive&&rumbleWrites(ri,2,false)==1&&rumbleWrites(ri,2,true)==on,"and holds one of Steam's own 0x80 reports as long, as before");close(rd);}
   UsbDevice liveDevice=new UsbDevice();UsbDeviceConnection liveIo=new UsbDeviceConnection();Events liveEvents=new Events();SteamControllerUsb live=make(liveDevice,liveIo,liveEvents);live.start();
   liveIo.receive(2,state(0x42));for(int i=0;i<200&&liveEvents.added.isEmpty();i++)Thread.sleep(5);
   check(liveEvents.added.equals(List.of(100)),"actual read loop discovers a controller from interrupt IN");
@@ -210,6 +278,18 @@ public class UsbServiceRelay implements UsbDriverListener {
  private final List<AbstractController> controllers=new ArrayList<>();
  public UsbServiceRelay(UsbDriverListener l){listener=l;}
 """ + forwarders + '}\n'
+def default_rumble_hold():
+    """The hold limit a fresh install runs with: the setting's default, which the reader of the setting must share."""
+    xml = (ROOT/'app/src/main/res/xml/preferences.xml').read_text()
+    at = xml.index('@array/steam_controller_rumble_hold_names')
+    block = xml[xml.rindex('<ListPreference', 0, at):xml.index('/>', at)]
+    key = re.search(r'android:key="([^"]+)"', block).group(1)
+    default = re.search(r'android:defaultValue="([^"]+)"', block).group(1)
+    config = (JAVA/'com/limelight/preferences/PreferenceConfiguration.java').read_text()
+    assert f'STEAM_CONTROLLER_RUMBLE_HOLD_PREF_STRING = "{key}";' in config, key
+    assert f'prefs.getString(STEAM_CONTROLLER_RUMBLE_HOLD_PREF_STRING, "{default}")' in config, default
+    return int(default)
+TEST = TEST.replace('@DEFAULT_HOLD@', str(default_rumble_hold()))
 with tempfile.TemporaryDirectory() as temp:
     work=Path(temp)
     constants = re.findall(r'public static final (?:byte|short|int) LI_(?:CCAP|CTYPE|TOUCH_EVENT|BATTERY_STATE|MOTION_TYPE|SCATTR)[^;]+;', (JAVA/'com/limelight/nvstream/jni/MoonBridge.java').read_text())

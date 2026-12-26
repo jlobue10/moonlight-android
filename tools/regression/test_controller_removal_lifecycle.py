@@ -80,6 +80,8 @@ public class RemovalLifecycle {
  static final int NATIVE_MOTION_RATE_HZ=250;static final long MOTION_BURST_WINDOW_NS=40_000_000L;
  void handleDeadZone(Vector2d vector,float radius){} // zero deadzone in this lifecycle fixture
  void assignControllerNumberIfNeeded(GenericControllerContext c){}
+ // The stream keeps its focus here; test_controller_focus.py runs the production gate.
+ boolean suppressedForFocus(GenericControllerContext c){return false;}
  void refreshInputDeviceContextSnapshot(){}
  static class VirtualController {
   final RemovalLifecycle controllerHandler;final ControllerInputContext inputContext=new ControllerInputContext();

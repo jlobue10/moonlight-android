@@ -32,8 +32,8 @@ STUBS = {
  'android/os/Process.java': 'package android.os; public class Process { public static final int THREAD_PRIORITY_URGENT_DISPLAY=-8; }',
  'android/os/SystemClock.java': 'package android.os; public class SystemClock { public static long now=1000; public static long uptimeMillis(){return now;} }',
  'android/os/Handler.java': '''package android.os; import java.util.*;
- public class Handler { public final List<Runnable> delayed=new ArrayList<>(); public Handler(Looper l){}
- public boolean post(Runnable r){r.run();return true;} public boolean postDelayed(Runnable r,long delay){delayed.add(r);return true;}
+ public class Handler { public final List<Runnable> delayed=new ArrayList<>(); public final Map<Runnable,Long> delays=new IdentityHashMap<>(); public Handler(Looper l){}
+ public boolean post(Runnable r){r.run();return true;} public boolean postDelayed(Runnable r,long delay){delayed.add(r);delays.put(r,delay);return true;}
  public void removeCallbacks(Runnable r){delayed.removeIf(x->x==r);} public void removeCallbacksAndMessages(Object o){delayed.clear();} }''',
  'android/content/Context.java': '''package android.content; import android.bluetooth.*; public class Context { public static final int MODE_PRIVATE=0, RECEIVER_EXPORTED=2; public static final String BLUETOOTH_SERVICE="bluetooth";
  public static int registrations, unregistrations; public static BroadcastReceiver receiver; public static BluetoothManager manager=new BluetoothManager();
@@ -60,10 +60,11 @@ STUBS = {
  public boolean requestMtu(int m){++mtuRequests;boolean accepted=acceptMtu;if(beforeMtuReturn!=null){Runnable r=beforeMtuReturn;beforeMtuReturn=null;r.run();}return accepted;}
  public boolean discoverServices(){discovered=true;return true;} public BluetoothGattService getService(UUID u){return service;}
  public boolean setCharacteristicNotification(BluetoothGattCharacteristic c,boolean b){return true;}
- public boolean writeDescriptor(BluetoothGattDescriptor d){return acceptDescriptor;}
+ public List<BluetoothGattDescriptor> descriptorWrites=new ArrayList<>(); public List<byte[]> descriptorValues=new ArrayList<>(); public List<Object> ops=new ArrayList<>();
+ public boolean writeDescriptor(BluetoothGattDescriptor d){if(!acceptDescriptor)return false;descriptorWrites.add(d);descriptorValues.add(d.value.clone());ops.add(d);return true;}
  public List<BluetoothGattCharacteristic> targets=new ArrayList<>();
  public Runnable beforeWriteReturn;
- public boolean writeCharacteristic(BluetoothGattCharacteristic c){if(!acceptWrite)return false;writes.add(c.value.clone());targets.add(c);
+ public boolean writeCharacteristic(BluetoothGattCharacteristic c){if(!acceptWrite)return false;writes.add(c.value.clone());targets.add(c);ops.add(c);
   if(beforeWriteReturn!=null){Runnable r=beforeWriteReturn;beforeWriteReturn=null;r.run();}return true;}
  public List<BluetoothGattCharacteristic> reads=new ArrayList<>(); public boolean acceptRead=true;
  public boolean readCharacteristic(BluetoothGattCharacteristic c){if((c.getProperties()&BluetoothGattCharacteristic.PROPERTY_READ)==0)return false;reads.add(c);return acceptRead;}
@@ -78,9 +79,9 @@ STUBS = {
  public int writeType; public java.util.List<Integer> writeTypes=new java.util.ArrayList<>();
  public void setWriteType(int t){writeType=t;} public boolean setValue(byte[] v){value=v;writeTypes.add(writeType);return true;} public byte[] getValue(){return value;} }''',
  'android/bluetooth/BluetoothGattDescriptor.java': '''package android.bluetooth; public class BluetoothGattDescriptor {
- public static final byte[] ENABLE_NOTIFICATION_VALUE={1,0}; public BluetoothGattCharacteristic ch;
+ public static final byte[] ENABLE_NOTIFICATION_VALUE={1,0}, DISABLE_NOTIFICATION_VALUE={0,0}; public BluetoothGattCharacteristic ch; public byte[] value;
  public BluetoothGattDescriptor(BluetoothGattCharacteristic c){ch=c;} public BluetoothGattCharacteristic getCharacteristic(){return ch;}
- public boolean setValue(byte[] b){return true;} }''',
+ public boolean setValue(byte[] b){value=b;return true;} }''',
  'android/bluetooth/BluetoothGattCallback.java': '''package android.bluetooth; public class BluetoothGattCallback {
  public void onConnectionStateChange(BluetoothGatt g,int s,int n){} public void onMtuChanged(BluetoothGatt g,int m,int s){}
  public void onServicesDiscovered(BluetoothGatt g,int s){} public void onDescriptorWrite(BluetoothGatt g,BluetoothGattDescriptor d,int s){}
@@ -95,6 +96,8 @@ TEST = r'''import java.lang.reflect.*; import java.util.*; import android.blueto
 import com.limelight.binding.input.driver.*; import com.limelight.binding.input.driver.ble.*;
 public class BleRegression {
  static int failed,checks,states,added,batteryState=-1,batteryPercent=-1,touchDowns,touchMoves,touchUps;
+ // Every packet in the order it was handed over: "S" a state ("Sa" with A held), "D0"/"M0"/"U0" a pad event on that touchpad.
+ static final List<String> order=new java.util.concurrent.CopyOnWriteArrayList<>();
  static List<com.limelight.nvstream.input.SteamControllerAttributes> attrs=new ArrayList<>();
  static byte[] hex(String s){byte[] b=new byte[s.length()/2];for(int i=0;i<b.length;i++)b[i]=(byte)Integer.parseInt(s.substring(2*i,2*i+2),16);return b;}
  static void check(boolean ok,String name){checks++;System.out.println((ok?"PASS ":"FAIL ")+name);if(!ok)failed++;}
@@ -105,18 +108,34 @@ public class BleRegression {
  static void battery(SteamControllerBle d,int chargeState,int percent)throws Exception{
   Method m=null;for(Class<?> c=d.getClass();c!=null;c=c.getSuperclass()){try{m=c.getDeclaredMethod("handleBattery",byte[].class);break;}catch(NoSuchMethodException ignored){}}m.setAccessible(true);
   batteryState=-1;batteryPercent=-1;m.invoke(d,(Object)new byte[]{(byte)chargeState,(byte)percent});}
+ // The "Rumble hold limit" a fresh install runs with: the setting's default, read from preferences.xml by the script.
+ static final int DEFAULT_HOLD=@DEFAULT_HOLD@;
+ // What the next created driver gets as its hold limit (0 unless a check sets it).
+ static int holdMs;
+ /** Completes the write in flight and those queued behind it. */
+ static void settle(SteamControllerBle d,BluetoothGatt g)throws Exception{
+  BluetoothGattCallback cb=(BluetoothGattCallback)get(d,"gattCallback");
+  for(int i=0;i<64&&(boolean)get(d,"writeBusy");i++)cb.onCharacteristicWrite(g,g.targets.get(g.targets.size()-1),0);}
+ /** Lets time pass in 40 ms steps on a link that completes every write: the rumble re-send chain runs at its own cadence. */
+ static void pass(SteamControllerBle d,BluetoothGatt g,long ms)throws Exception{
+  Runnable refresh=(Runnable)get(d,"rumbleRefresh");
+  for(long t=0;t<ms;t+=40){settle(d,g);SystemClock.now+=40;refresh.run();}}
+ /** 0x80 rumble reports written to B5 since write number 'from': with the motors on, or motors off. */
+ static int rumbleWrites(BluetoothGatt g,BluetoothGattCharacteristic b5,int from,boolean on){
+  int n=0;for(int i=from;i<g.writes.size();i++){byte[] b=g.writes.get(i);if(g.targets.get(i)==b5&&b.length==9&&((b[3]|b[4]|b[6]|b[7])!=0)==on)n++;}return n;}
  static SteamControllerBle create(BluetoothDevice device)throws Exception{return createWith(device,0,100,0);}
  static SteamControllerBle createWith(BluetoothDevice device,int boostDb,int pulseScale,int masterGainDb)throws Exception{return createWith(device,boostDb,pulseScale,masterGainDb,false);}
  static SteamControllerBle createWith(BluetoothDevice device,int boostDb,int pulseScale,int masterGainDb,boolean selfTest)throws Exception{
   SteamControllerBle d=new SteamControllerBle(1,new UsbDriverListener(){
-   public void reportControllerState(int i,int b,float x,float y,float z,float w,float l,float r){states++;}
+   public void reportControllerState(int i,int b,float x,float y,float z,float w,float l,float r){states++;order.add((b&com.limelight.nvstream.input.ControllerPacket.A_FLAG)!=0?"Sa":"S");}
    public void reportControllerMotion(int i,byte t,float x,float y,float z){}
    public void reportControllerTouch(int i,byte pad,byte type,int pointer,float x,float y,float p){
+    order.add((type==com.limelight.nvstream.jni.MoonBridge.LI_TOUCH_EVENT_DOWN?"D":type==com.limelight.nvstream.jni.MoonBridge.LI_TOUCH_EVENT_UP?"U":"M")+pad);
     if(type==com.limelight.nvstream.jni.MoonBridge.LI_TOUCH_EVENT_DOWN)touchDowns++;else if(type==com.limelight.nvstream.jni.MoonBridge.LI_TOUCH_EVENT_UP)touchUps++;else touchMoves++;}
    public void deviceRemoved(AbstractController c){} public void deviceAdded(AbstractController c){added++;}
    public void reportControllerBattery(int i,byte s,byte p){batteryState=s;batteryPercent=p;}
    public void reportControllerSteamAttributes(int i,com.limelight.nvstream.input.SteamControllerAttributes a){attrs.add(a);}
-  },new Context(),device,false,false,0,0,0,boostDb,pulseScale,masterGainDb,selfTest,false,false);return d;
+  },new Context(),device,false,false,0,holdMs,0,boostDb,pulseScale,masterGainDb,selfTest,false,false);return d;
  }
  static SteamControllerBle make()throws Exception{SteamControllerBle d=create(new BluetoothDevice());d.start();return d;}
  static BluetoothGattCharacteristic command(){return new BluetoothGattCharacteristic("100f6c34-1735-4313-b402-38567131e5f3",BluetoothGattCharacteristic.PROPERTY_WRITE|BluetoothGattCharacteristic.PROPERTY_READ);}
@@ -133,6 +152,155 @@ public class BleRegression {
  static void await(java.util.concurrent.CountDownLatch latch){
   try{if(!latch.await(3,java.util.concurrent.TimeUnit.SECONDS))throw new AssertionError("callback did not reach its boundary");}
   catch(InterruptedException e){throw new AssertionError(e);}
+ }
+ // The Valve notify range 75..7C as the controller offers it, each with its client configuration descriptor.
+ static Map<String,BluetoothGattCharacteristic> notifyRange(BluetoothGatt g,String... ids){
+  Map<String,BluetoothGattCharacteristic> m=new LinkedHashMap<>();
+  for(String id:ids){BluetoothGattCharacteristic c=new BluetoothGattCharacteristic("100f6c"+id+"-1735-4313-b402-38567131e5f3",16);
+   c.descriptor=new BluetoothGattDescriptor(c);m.put(id,c);g.service.chars.add(c);}
+  return m;}
+ // The descriptor writes from index `from` on, as "7c+" (notifications on) or "7c-" (off), in order.
+ static String subscriptionWrites(BluetoothGatt g,int from){StringBuilder sb=new StringBuilder();
+  for(int i=from;i<g.descriptorWrites.size();i++)sb.append(sb.length()==0?"":" ")
+   .append(g.descriptorWrites.get(i).getCharacteristic().getUuid().toString().substring(6,8)).append(g.descriptorValues.get(i)[0]!=0?"+":"-");
+  return sb.toString();}
+ // Completes the setup subscriptions one by one, as the stack does.
+ static void completeSubscriptions(BluetoothGattCallback cb,BluetoothGatt g){
+  for(int i=0;i<g.descriptorWrites.size();i++)cb.onDescriptorWrite(g,g.descriptorWrites.get(i),0);}
+ // Completes whatever the write queue has in flight until it is idle; true if the link closed while an operation was still outstanding.
+ static boolean drainQueue(SteamControllerBle d,BluetoothGattCallback cb,BluetoothGatt g)throws Exception{
+  boolean early=false;
+  for(int n=0;n<64;n++){Object p=get(d,"inFlight");if(p==null)break;early|=g.closed;Object cccd=tryGet(p,"cccd");
+   if(cccd!=null)cb.onDescriptorWrite(g,(BluetoothGattDescriptor)cccd,0);else cb.onCharacteristicWrite(g,(BluetoothGattCharacteristic)get(p,"ch"),0);}
+  return early;}
+ static final String[] RANGE={"75","76","77","78","79","7a","7b","7c"};
+ static final String RANGE_OFF="7c- 78- 79- 75- 76- 77- 7b- 7a-";
+ static void subscriptionHygiene()throws Exception{
+  // After 20.7.0: only what the driver reads is subscribed (the selected state characteristic,
+  // battery, the 0x44 haptic acknowledgement); the lizard mode mouse (75) and keyboard (76)
+  // reports, 77, 7B and the unselected state layout are left alone.
+  {BluetoothDevice dev=new BluetoothDevice();SteamControllerBle d=create(dev);d.start();BluetoothGatt g=dev.next;
+   g.service.chars.add(command());Map<String,BluetoothGattCharacteristic> ch=notifyRange(g,RANGE);
+   BluetoothGattCallback cb=(BluetoothGattCallback)get(d,"gattCallback");Handler h=(Handler)get(d,"handler");int addedBefore=added;
+   cb.onServicesDiscovered(g,0);completeSubscriptions(cb,g);String subscribed=subscriptionWrites(g,0);
+   check(subscribed.equals("7c+ 78+ 79+"),"only the selected state, battery and acknowledgement characteristics are subscribed, state first (got: "+subscribed+")");
+   check(added==addedBefore+1&&get(d,"stateChar")==ch.get("7c")&&!subscribed.contains("75")&&!subscribed.contains("76"),
+         "the controller is announced without subscribing the lizard mode mouse (75) and keyboard (76) reports");
+   // No state report arrived during setup: the link is announced as before, and a one-second
+   // wait is armed that falls back to the subscriptions builds up to 20.7.0 made.
+   Object watchdog=tryGet(d,"firstReportWatchdog");
+   check(watchdog!=null&&h.delayed.contains(watchdog)&&h.delays.get(watchdog)==1000L,"a link that has delivered no state report arms the one-second fallback");
+   int before=g.descriptorWrites.size();boolean busy=(boolean)get(d,"writeBusy");
+   if(watchdog!=null)((Runnable)watchdog).run();
+   boolean waited=busy&&g.descriptorWrites.size()==before;drainQueue(d,cb,g);String widened=subscriptionWrites(g,before);
+   check(waited&&widened.equals("75+ 76+ 77+ 7b+ 7a+"),"no state report within the wait subscribes the rest of the range, one write at a time behind the setup writes (got: "+widened+")");
+   check(widened.length()!=0&&added==addedBefore+1&&!g.closed&&get(d,"gatt")==g&&(boolean)get(d,"linkReady"),"the fallback keeps the link and its announcement");
+   before=g.descriptorWrites.size();if(watchdog!=null)((Runnable)watchdog).run();drainQueue(d,cb,g);
+   check(widened.length()!=0&&g.descriptorWrites.size()==before,"the fallback runs once per link");
+   // stop(): motors-off and the two restores first, as before, then every subscription off; the
+   // link closes from the last completion, and the forced close waits 200 ms longer at most.
+   int ops=g.ops.size();before=g.descriptorWrites.size();d.stop();Long wait=h.delays.get(get(d,"closeLink"));
+   boolean early=drainQueue(d,cb,g);List<Object> stopOps=g.ops.subList(ops,g.ops.size());String off=subscriptionWrites(g,before);
+   boolean restoresFirst=stopOps.size()==11;for(int i=0;i<3&&restoresFirst;i++)restoresFirst=stopOps.get(i) instanceof BluetoothGattCharacteristic;
+   check(off.equals(RANGE_OFF),"stop turns off what the link subscribed, the widened ones included (got: "+off+")");
+   check(restoresFirst&&(g.writes.get(g.writes.size()-2)[0]&255)==0x85&&(g.writes.get(g.writes.size()-1)[0]&255)==0x8E,
+         "the motors-off and the two restore writes still go out ahead of the subscription writes");
+   check(off.length()!=0&&!early&&g.closed,"the link closes from the last subscription write's completion, not before");
+   SteamControllerBle plain=make();set(plain,"writeChar",command());plain.stop();Long plainWait=((Handler)get(plain,"handler")).delays.get(get(plain,"closeLink"));
+   check(wait!=null&&wait==600L&&plainWait!=null&&plainWait==400L,"the forced close waits 600 ms with subscriptions to turn off and 400 ms, as before, without (got: "+wait+", "+plainWait+")");}
+  // The normal case on hardware: the state characteristic is subscribed first, so a report
+  // arrives while the others complete. No fallback is armed, and stop() also clears the part of
+  // the range this link never subscribed (what earlier builds left switched on).
+  {BluetoothDevice dev=new BluetoothDevice();SteamControllerBle d=create(dev);d.start();BluetoothGatt g=dev.next;
+   g.service.chars.add(command());Map<String,BluetoothGattCharacteristic> ch=notifyRange(g,RANGE);
+   BluetoothGattCallback cb=(BluetoothGattCallback)get(d,"gattCallback");Handler h=(Handler)get(d,"handler");int addedBefore=added;
+   cb.onServicesDiscovered(g,0);cb.onDescriptorWrite(g,ch.get("7c").descriptor,0);
+   ch.get("7c").value=new byte[45];ch.get("7c").value[1]=1;cb.onCharacteristicChanged(g,ch.get("7c"));
+   completeSubscriptions(cb,g);drainQueue(d,cb,g);String subscribed=subscriptionWrites(g,0);
+   Object watchdog=tryGet(d,"firstReportWatchdog");
+   check(subscribed.equals("7c+ 78+ 79+")&&added==addedBefore+1&&(watchdog==null||!h.delayed.contains(watchdog)),
+         "a state report during setup keeps the narrowed list: no fallback is armed (got: "+subscribed+")");
+   int statesBefore=states;cb.onCharacteristicChanged(g,ch.get("7c"));
+   check(subscribed.equals("7c+ 78+ 79+")&&states==statesBefore+1,"the first state after the announcement still reaches the listener on the narrowed list");
+   int before=g.descriptorWrites.size();d.stop();boolean early=drainQueue(d,cb,g);String off=subscriptionWrites(g,before);
+   check(off.equals(RANGE_OFF)&&!early&&g.closed,"stop turns off its own subscriptions, then the rest of the range earlier builds left on (got: "+off+")");}
+  // A report that arrives after setup but inside the wait: the fallback finds it and does nothing.
+  {BluetoothDevice dev=new BluetoothDevice();SteamControllerBle d=create(dev);d.start();BluetoothGatt g=dev.next;
+   g.service.chars.add(command());Map<String,BluetoothGattCharacteristic> ch=notifyRange(g,RANGE);
+   BluetoothGattCallback cb=(BluetoothGattCallback)get(d,"gattCallback");
+   cb.onServicesDiscovered(g,0);completeSubscriptions(cb,g);drainQueue(d,cb,g);Object watchdog=tryGet(d,"firstReportWatchdog");
+   ch.get("7c").value=new byte[45];cb.onCharacteristicChanged(g,ch.get("7c"));
+   int before=g.descriptorWrites.size();if(watchdog!=null)((Runnable)watchdog).run();drainQueue(d,cb,g);
+   check(watchdog!=null&&g.descriptorWrites.size()==before,"a state report inside the wait leaves the narrowed list in place");d.stop();}
+  // The stack refusing the fallback's subscription writes costs those subscriptions, never the link.
+  {BluetoothDevice dev=new BluetoothDevice();SteamControllerBle d=create(dev);d.start();BluetoothGatt g=dev.next;
+   g.service.chars.add(command());notifyRange(g,RANGE);
+   BluetoothGattCallback cb=(BluetoothGattCallback)get(d,"gattCallback");
+   cb.onServicesDiscovered(g,0);completeSubscriptions(cb,g);drainQueue(d,cb,g);Object watchdog=tryGet(d,"firstReportWatchdog");
+   g.acceptDescriptor=false;if(watchdog!=null)((Runnable)watchdog).run();
+   boolean retried=!((Deque<?>)get(d,"writeQueue")).isEmpty();
+   SystemClock.now+=250;((Runnable)get(d,"retryFlush")).run();
+   boolean dropped=((Deque<?>)get(d,"writeQueue")).isEmpty()&&get(d,"inFlight")==null;
+   SystemClock.now+=2001;((Runnable)get(d,"retryFlush")).run();
+   int writes=g.writes.size();d.steamHaptic(new byte[]{(byte)0x81,0,1,0,1,0,1,0});
+   check(watchdog!=null&&retried&&dropped&&get(d,"gatt")==g&&!g.closed&&g.writes.size()==writes+1,
+         "refused fallback subscriptions are retried briefly, then dropped without recycling the link or blocking haptics");d.stop();}
+  // The same refusal during stop(): the restores still go out, the subscription writes are given
+  // up after the retry window and the link closes without waiting for the forced close.
+  {BluetoothDevice dev=new BluetoothDevice();SteamControllerBle d=create(dev);d.start();BluetoothGatt g=dev.next;
+   g.service.chars.add(command());notifyRange(g,RANGE);
+   BluetoothGattCallback cb=(BluetoothGattCallback)get(d,"gattCallback");
+   cb.onServicesDiscovered(g,0);completeSubscriptions(cb,g);drainQueue(d,cb,g);
+   int writes=g.writes.size();g.acceptDescriptor=false;d.stop();drainQueue(d,cb,g);
+   boolean openAfterRestores=!g.closed&&g.writes.size()==writes+3;
+   SystemClock.now+=250;((Runnable)get(d,"retryFlush")).run();
+   check(openAfterRestores&&g.closed,"refused subscription writes during stop are dropped after the retry window and the link closes");}
+  // A failed completion (the controller or the stack answers with an error) moves on to the next.
+  {BluetoothDevice dev=new BluetoothDevice();SteamControllerBle d=create(dev);d.start();BluetoothGatt g=dev.next;
+   g.service.chars.add(command());notifyRange(g,RANGE);
+   BluetoothGattCallback cb=(BluetoothGattCallback)get(d,"gattCallback");
+   cb.onServicesDiscovered(g,0);completeSubscriptions(cb,g);drainQueue(d,cb,g);
+   int before=g.descriptorWrites.size();d.stop();
+   for(int n=0;n<32&&get(d,"inFlight")!=null;n++){Object p=get(d,"inFlight");Object cccd=tryGet(p,"cccd");
+    if(cccd!=null)cb.onDescriptorWrite(g,(BluetoothGattDescriptor)cccd,133);else cb.onCharacteristicWrite(g,(BluetoothGattCharacteristic)get(p,"ch"),0);}
+   check(subscriptionWrites(g,before).equals(RANGE_OFF)&&g.closed,"a subscription write that fails does not stop the ones behind it or the close");}
+  // stop() while the first setup subscription is still outstanding: that one is turned off too,
+  // with the ones setup had not reached yet.
+  {BluetoothDevice dev=new BluetoothDevice();SteamControllerBle d=create(dev);d.start();BluetoothGatt g=dev.next;
+   g.service.chars.add(command());notifyRange(g,RANGE);
+   BluetoothGattCallback cb=(BluetoothGattCallback)get(d,"gattCallback");int addedBefore=added;
+   cb.onServicesDiscovered(g,0);int before=g.descriptorWrites.size();d.stop();
+   cb.onDescriptorWrite(g,g.descriptorWrites.get(0),0);drainQueue(d,cb,g);
+   check(before==1&&subscriptionWrites(g,before).equals(RANGE_OFF)&&g.closed&&added==addedBefore,
+         "a stop during setup turns off the subscription already written and the rest of the range, and announces nothing");}
+  // stop() turns subscriptions off on the controller, so an earlier stream's driver that stops
+  // late (its activity destroyed after the next stream started) silences this link. Two
+  // keep-alives without a state report write the link's subscriptions again; reports stop that.
+  {BluetoothDevice dev=new BluetoothDevice();SteamControllerBle d=create(dev);d.start();BluetoothGatt g=dev.next;
+   g.service.chars.add(command());Map<String,BluetoothGattCharacteristic> ch=notifyRange(g,RANGE);
+   BluetoothGattCallback cb=(BluetoothGattCallback)get(d,"gattCallback");BluetoothGattCharacteristic state=ch.get("7c");
+   cb.onServicesDiscovered(g,0);cb.onDescriptorWrite(g,state.descriptor,0);
+   state.value=new byte[45];cb.onCharacteristicChanged(g,state);completeSubscriptions(cb,g);drainQueue(d,cb,g);
+   Runnable keepAlive=(Runnable)get(d,"keepAlive");int before=g.descriptorWrites.size();
+   keepAlive.run();drainQueue(d,cb,g);keepAlive.run();drainQueue(d,cb,g);boolean patient=g.descriptorWrites.size()==before;
+   keepAlive.run();drainQueue(d,cb,g);String again=subscriptionWrites(g,before);
+   check(patient&&again.equals("7c+ 78+ 79+")&&get(d,"gatt")==g&&!g.closed,
+         "two keep-alives without a state report write the link's subscriptions again, on the same link (got: "+again+")");
+   before=g.descriptorWrites.size();cb.onCharacteristicChanged(g,state);
+   for(int i=0;i<2;i++){keepAlive.run();drainQueue(d,cb,g);}
+   check(again.length()!=0&&g.descriptorWrites.size()==before,"state reports arriving again end the rewrites");
+   for(int i=0;i<10;i++)keepAlive.run();   // nothing completes: a stalled link
+   int waiting=0;for(Object item:(Deque<?>)get(d,"writeQueue"))if(tryGet(item,"cccd")!=null)waiting++;
+   check(waiting==3,"a stalled silent link keeps one rewrite of each subscription waiting, not one per keep-alive (got: "+waiting+")");d.stop();}
+  // Firmware without a 0x45/0x47 characteristic: which of the range carries state is unknown, so
+  // all of it is still subscribed (no fallback to arm), and stop() turns all of it off.
+  {BluetoothDevice dev=new BluetoothDevice();SteamControllerBle d=create(dev);d.start();BluetoothGatt g=dev.next;
+   g.service.chars.add(command());notifyRange(g,"75","76","77","78","79","7b");
+   BluetoothGattCallback cb=(BluetoothGattCallback)get(d,"gattCallback");Handler h=(Handler)get(d,"handler");int addedBefore=added;
+   cb.onServicesDiscovered(g,0);completeSubscriptions(cb,g);drainQueue(d,cb,g);String subscribed=subscriptionWrites(g,0);
+   Object watchdog=tryGet(d,"firstReportWatchdog");int before=g.descriptorWrites.size();d.stop();drainQueue(d,cb,g);String off=subscriptionWrites(g,before);
+   check(subscribed.equals("78+ 75+ 76+ 77+ 79+ 7b+")&&added==addedBefore+1&&watchdog==null&&off.equals("78- 75- 76- 77- 79- 7b-")&&g.closed,
+         "the legacy range stays fully subscribed and is fully turned off at stop (got: "+subscribed+" / "+off+")");}
  }
  static void staleWriteCompletion(boolean afterDrain)throws Exception{
   SteamControllerBle driver=make();BluetoothGatt retired=(BluetoothGatt)get(driver,"gatt");
@@ -269,7 +437,7 @@ public class BleRegression {
   d=make();old=(BluetoothGatt)get(d,"gatt");old.service.chars.add(output);before=added;
   ((BluetoothGattCallback)get(d,"gattCallback")).onServicesDiscovered(old,0);
   check(old.closed && added==before,"a service without any input characteristic cannot announce a controller");
-  // With 7A present the range is still subscribed (acks/pings stay visible) but only 7A decodes.
+  // With 7A present only 7A decodes (the rest of the range is no longer subscribed: subscriptionHygiene).
   d=make();old=(BluetoothGatt)get(d,"gatt");old.service.chars.add(command());old.service.chars.add(legacy);old.service.chars.add(notify);before=added;
   callback=(BluetoothGattCallback)get(d,"gattCallback");callback.onServicesDiscovered(old,0);
   check(!old.closed && added==before+1 && get(d,"stateChar")==notify,"7A is selected over the legacy range");
@@ -300,6 +468,14 @@ public class BleRegression {
   callback.onCharacteristicChanged(old,timestamped);
   check(Math.abs(((float[])get(d,"lastTouchX"))[0]-0.7500076f)<0.0001f,
         "0x47 trackpad coordinate skips the sampling timestamp");
+  // Without pad pacing (this driver) a notification is forwarded as it arrives. The host makes a report of
+  // every packet: a pad's MOVE or UP must leave ahead of the notification's state, a DOWN behind it.
+  order.clear();timestamped.value[1]=0;timestamped.value[20]=0x20;callback.onCharacteristicChanged(old,timestamped);
+  check(order.equals(List.of("M0","S")),"Bluetooth without pad pacing: a button change and a pad move in one notification leave as MOVE, then state "+order);
+  order.clear();timestamped.value[1]=1;timestamped.value[4]=0;callback.onCharacteristicChanged(old,timestamped);
+  check(order.equals(List.of("U0","Sa")),"Bluetooth without pad pacing: a button change and a lift leave as UP, then state "+order);
+  order.clear();timestamped.value[1]=0;timestamped.value[4]=2;callback.onCharacteristicChanged(old,timestamped);
+  check(order.equals(List.of("S","D0")),"Bluetooth without pad pacing: a button change and a first touch leave as state, then DOWN "+order);
   before=states;notify.value=new byte[45];callback.onCharacteristicChanged(old,notify);
   output.value=new byte[45];callback.onCharacteristicChanged(old,output);
   check(states==before,"old and unrelated long reports cannot overwrite selected 0x47 input");
@@ -369,6 +545,51 @@ public class BleRegression {
    check(old.writes.size()==7,"a report with neither an offered characteristic nor a feature form is dropped");
    d.stop();w=old.writes.size()-1;
    check(w==7&&old.targets.get(w)==outRumble&&Arrays.equals(old.writes.get(w),new byte[9]),"stop() sends its motors-off as a zero 0x80 on B5");}
+  // An ordinary rumble (the host's motor values) arrives once and lasts until the host's zero. The hold
+  // limit a fresh install runs with must not cut it short; a host that falls silent is cut off after 60 s.
+  {holdMs=DEFAULT_HOLD;d=make();holdMs=0;old=(BluetoothGatt)get(d,"gatt");BluetoothGattCharacteristic feat=command();notify.descriptor=null;notify.value=new byte[45];
+   old.service.chars.add(outRumble);old.service.chars.add(outPulse);old.service.chars.add(outCmd);old.service.chars.add(feat);old.service.chars.add(notify);
+   callback=(BluetoothGattCallback)get(d,"gattCallback");callback.onServicesDiscovered(old,0);
+   callback.onCharacteristicWrite(old,feat,0);callback.onCharacteristicWrite(old,feat,0);
+   int from=old.writes.size();
+   d.rumble((short)20000,(short)10000);pass(d,old,2000);
+   int on=rumbleWrites(old,outRumble,from,true);pass(d,old,80);
+   check(on>=45&&rumbleWrites(old,outRumble,from,true)>on&&rumbleWrites(old,outRumble,from,false)==0&&(boolean)get(d,"rumbleActive"),
+         "default hold limit ("+DEFAULT_HOLD+"): one ordinary rumble command is still re-sent every 40 ms after 2 s, with no motors off ("+on+" writes in 2 s)");
+   d.rumble((short)0,(short)0);settle(d,old);on=rumbleWrites(old,outRumble,from,true);
+   boolean off=rumbleWrites(old,outRumble,from,false)==1&&!(boolean)get(d,"rumbleActive");pass(d,old,400);
+   check(off&&rumbleWrites(old,outRumble,from,true)==on&&rumbleWrites(old,outRumble,from,false)==1,"the host's zero stops an ordinary rumble at once: one motors off and no further re-send");
+   from=old.writes.size();d.rumble((short)20000,(short)10000);pass(d,old,59_800);
+   on=rumbleWrites(old,outRumble,from,true);pass(d,old,80);
+   boolean alive=rumbleWrites(old,outRumble,from,true)>on&&rumbleWrites(old,outRumble,from,false)==0;
+   pass(d,old,400);on=rumbleWrites(old,outRumble,from,true);pass(d,old,400);
+   check(alive&&rumbleWrites(old,outRumble,from,false)==1&&rumbleWrites(old,outRumble,from,true)==on&&!(boolean)get(d,"rumbleActive"),
+         "default hold limit: a host that falls silent is re-sent for 60 s (still at 59.9 s), then one motors off ends it");
+   // Steam's own 0x80 report is not an ordinary rumble: Steam sends it again while its rumble lasts.
+   byte[] steamRumble={(byte)0x80,0,0,0,0x10,0x27,0,0x10,0x27,0};
+   from=old.writes.size();d.steamHaptic(steamRumble);pass(d,old,400);
+   boolean held=rumbleWrites(old,outRumble,from,true)>=9&&rumbleWrites(old,outRumble,from,false)==0;
+   pass(d,old,200);on=rumbleWrites(old,outRumble,from,true);pass(d,old,400);
+   check(held&&rumbleWrites(old,outRumble,from,false)==1&&rumbleWrites(old,outRumble,from,true)==on,"default hold limit: one of Steam's own 0x80 reports is held 0.5 s as before, then motors off");
+   from=old.writes.size();for(int i=0;i<50;i++){d.steamHaptic(steamRumble);pass(d,old,40);}
+   boolean steady=rumbleWrites(old,outRumble,from,false)==0&&rumbleWrites(old,outRumble,from,true)>=50;
+   d.steamHaptic(new byte[]{(byte)0x80,0,0,0,0,0,0,0,0,0});settle(d,old);on=rumbleWrites(old,outRumble,from,true);pass(d,old,400);
+   check(steady&&rumbleWrites(old,outRumble,from,false)==1&&rumbleWrites(old,outRumble,from,true)==on,"Steam's 0x80 sent again every 40 ms for 2 s is never interrupted, and Steam's zero stops it at once");
+   from=old.writes.size();d.rumble((short)20000,(short)10000);pass(d,old,1000);
+   settle(d,old);on=rumbleWrites(old,outRumble,from,true);d.stop();
+   boolean stopped=rumbleWrites(old,outRumble,from,false)==1;pass(d,old,200);
+   check(stopped&&rumbleWrites(old,outRumble,from,false)==1&&rumbleWrites(old,outRumble,from,true)==on,"the end of the stream stops an ordinary rumble that was still running: one motors off and no further re-send");}
+  // A chosen hold limit still ends both kinds, for hosts that never send the zero.
+  {holdMs=2000;d=make();holdMs=0;old=(BluetoothGatt)get(d,"gatt");BluetoothGattCharacteristic feat=command();notify.descriptor=null;notify.value=new byte[45];
+   old.service.chars.add(outRumble);old.service.chars.add(outPulse);old.service.chars.add(outCmd);old.service.chars.add(feat);old.service.chars.add(notify);
+   callback=(BluetoothGattCallback)get(d,"gattCallback");callback.onServicesDiscovered(old,0);
+   callback.onCharacteristicWrite(old,feat,0);callback.onCharacteristicWrite(old,feat,0);
+   int from=old.writes.size();d.rumble((short)20000,(short)10000);pass(d,old,1900);
+   boolean alive=rumbleWrites(old,outRumble,from,false)==0;pass(d,old,200);int on=rumbleWrites(old,outRumble,from,true);pass(d,old,400);
+   check(alive&&rumbleWrites(old,outRumble,from,false)==1&&rumbleWrites(old,outRumble,from,true)==on,"a chosen hold limit of 2 s ends an ordinary rumble after 2 s");
+   from=old.writes.size();d.steamHaptic(new byte[]{(byte)0x80,0,0,0,0x10,0x27,0,0x10,0x27,0});pass(d,old,1900);
+   alive=rumbleWrites(old,outRumble,from,false)==0;pass(d,old,200);on=rumbleWrites(old,outRumble,from,true);pass(d,old,400);
+   check(alive&&rumbleWrites(old,outRumble,from,false)==1&&rumbleWrites(old,outRumble,from,true)==on,"and holds one of Steam's own 0x80 reports as long, as before");d.stop();}
   // A stack/link status (0x80 and up, here 133) on a write request switches the link to
   // write-without-response and re-sends; it is not a refusal by the controller.
   {d=make();old=(BluetoothGatt)get(d,"gatt");BluetoothGattCharacteristic feat=command();
@@ -1120,6 +1341,7 @@ public class BleRegression {
    int beforePulse=wg.writes.size();wo.steamHaptic(new byte[]{(byte)0x81,0,1,0,1,0,1,0});
    check(wg.writes.size()==beforePulse+1,"a write-only link still sends haptics after skipping attributes");wo.stop();}
   retiredAttributePublication();
+  subscriptionHygiene();
   System.out.println(checks+" checks, "+failed+" failures");if(failed!=0)System.exit(1);
  }
 }'''
@@ -1149,6 +1371,19 @@ public class ManagerHarness {
  static boolean hasPermission(Context c){return true;}
  public void start(BluetoothDevice d){startDriver(d);}
 """ + '\n'.join(manager_methods).replace('SteamControllerBleManager.this', 'ManagerHarness.this') + '}'
+
+def default_rumble_hold():
+    """The hold limit a fresh install runs with: the setting's default, which the reader of the setting must share."""
+    xml = (ROOT/'app/src/main/res/xml/preferences.xml').read_text()
+    at = xml.index('@array/steam_controller_rumble_hold_names')
+    block = xml[xml.rindex('<ListPreference', 0, at):xml.index('/>', at)]
+    key = re.search(r'android:key="([^"]+)"', block).group(1)
+    default = re.search(r'android:defaultValue="([^"]+)"', block).group(1)
+    config = (JAVA/'com/limelight/preferences/PreferenceConfiguration.java').read_text()
+    assert f'STEAM_CONTROLLER_RUMBLE_HOLD_PREF_STRING = "{key}";' in config, key
+    assert f'prefs.getString(STEAM_CONTROLLER_RUMBLE_HOLD_PREF_STRING, "{default}")' in config, default
+    return int(default)
+TEST = TEST.replace('@DEFAULT_HOLD@', str(default_rumble_hold()))
 
 with tempfile.TemporaryDirectory(prefix='ble-regression-') as directory:
     work = pathlib.Path(directory)

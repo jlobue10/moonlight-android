@@ -107,6 +107,8 @@ public class FeedbackStop {
  void rumbleQuadVibrators(Vibrator v,short a,short b,short c,short d){}
  void rumbleDualVibrators(Vibrator v,short a,short b){}
  void rumbleSingleVibrator(Vibrator v,short a,short b){}
+ // The stream keeps its focus here; test_controller_focus.py runs the production gate.
+ boolean suppressedForFocus(InputDeviceContext c){return false;}
  METHODS
  void feedback(String kind){
   switch(kind){

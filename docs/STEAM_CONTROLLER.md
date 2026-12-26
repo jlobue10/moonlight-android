@@ -29,9 +29,10 @@ later (ACL connected broadcast). Each driver:
 1. connects GATT (`TRANSPORT_LE`, high connection priority, MTU 100), discovers the Valve service,
    uses feature characteristic `0x100f6c34` for commands, and decodes state from characteristic
    `0x100f6c7c` (report 0x47) or `0x100f6c7a` (report 0x45), plus battery `0x100f6c78` when available.
-   Report 0x47 is preferred when both exist. Every notify characteristic in `0x100f6c75..7c` is
-   subscribed so command acknowledgements stay visible in the log, but only the selected state
-   characteristic is decoded. Setup requires a successful state subscription; battery success
+   Report 0x47 is preferred when both exist. Only what the driver reads is subscribed: the
+   selected state characteristic, battery, and the haptic acknowledgement `0x100f6c79` (builds up
+   to 20.7.0 subscribed every notify characteristic in `0x100f6c75..7c`; see "After 20.7.0:
+   Bluetooth notification hygiene"). Setup requires a successful state subscription; battery success
    alone does not announce a controller. The HID output reports 0x80..0x89 each have their own
    writable characteristic at `0x100f6cb5` + (id − 0x80) (B5 = 0x80 rumble, B6 = 0x81 pulse,
    B7 = 0x82 haptic command, ...), mirroring the input reports on `0x100f6c75` + (id − 0x40)
@@ -70,7 +71,8 @@ later (ACL connected broadcast). Each driver:
    re-sends the whole settings triple, and `stop()` restores lizard mode through the same queue
    before closing the link (fork.28);
 5. on stop restores the default digital mappings and settings so the controller works as a
-   keyboard/mouse for the rest of the system again.
+   keyboard/mouse for the rest of the system again, then turns the notifications of the whole
+   `0x100f6c75..7c` range off on the controller.
 
 ### Button mapping
 
@@ -148,7 +150,8 @@ original; these were used as documentation.
   log: `Rumble on gamepad 0: 6600 6600`, `7300 8000`, ... and no `0000 0000`), which with an
   unbounded pulse train left the pads buzzing until the next event. Settings → Input → "Rumble hold
   limit" (default 0.5 s, or "Until the host says stop" for the old behaviour) bounds how long one
-  host event may rumble. The host-side cause is still open (driver `apply_ds5_output` ignores
+  host event may rumble. (The default is "Until the host stops it" since the change after 20.7.0,
+  see "an ordinary rumble lasts until the host stops it" below.) The host-side cause is still open (driver `apply_ds5_output` ignores
   `HAPTICS_SELECT`-only reports? Steam's stop path?); narrowing test = compare `vhf_ds4` and `ds4`.
 - Whether the IMU setting takes effect over BLE (otherwise motion stays at zero; turn the motion
   setting off).
@@ -197,6 +200,69 @@ Steam Controller BLE: stick extents (raw): left max 1.167 (|x| 0.83 |y| 0.84) in
   peaks W 0.83 NW 1.17 N 0.84 ..., right ...; rim calibration on, extents left 0.830/0.840 right ...
 ```
 
+## After 20.7.0: an ordinary rumble lasts until the host stops it (not tested on hardware)
+
+An ordinary rumble is the host's plain command for the two motors (low and high frequency), as
+opposed to Steam's own haptic reports (0x80 to 0x85, `LI_CCAP_STEAM_HAPTIC`). A host sends it
+only when the value changes: one command starts a rumble, a zero ends it, and nothing is sent
+in between, however long the rumble lasts.
+
+Two timers act on it in this driver:
+
+- The controller's firmware stops a rumble by itself after about 50 ms, so the driver sends the
+  command again every 40 ms, on the cable, the puck and Bluetooth. This is unchanged.
+- The "Rumble hold limit" (fork.14) ends that re-sending some time after the host's last
+  command, with a motors-off of the driver's own. It exists because a Vibepollo 2.0.0 host
+  presenting a DualSense forwarded Steam's menu haptics as rumble and never sent the zero, so
+  the pads buzzed until the next event. Its default was 0.5 s, and that also cut every rumble a
+  game held for longer than half a second (the setting's summary said so).
+
+The default is now "Until the host stops it": the command is sent again until the host's zero,
+and for 60 s at most when the host falls silent (`SteamControllerInput.RUMBLE_LIMIT_MS`).
+60 s is what `ControllerHandler` gives every other controller's vibration for the same reason,
+and what Nightjar uses on Android. As before, the rumble ends at once on the host's zero, at
+the end of the stream and when the controller is removed (`destroy()` sends a zero, `stop()`
+writes motors off), and with the link.
+
+One of Steam's own 0x80 rumble reports keeps a short hold, 0.5 s after the last one
+(`STEAM_RUMBLE_HOLD_MS`): Steam sends it again every 40 to 50 ms while its rumble lasts, so
+nothing is cut, and a zero that is lost is made up for in half a second.
+
+The setting stays, for hosts that never send the zero. A chosen limit applies to both kinds,
+as it did:
+
+| "Rumble hold limit" | ordinary rumble, after the host's last command | Steam's 0x80 report, after the last one |
+|---|---|---|
+| Until the host stops it (default) | 60 s (was: no limit) | 0.5 s (was: no limit) |
+| 0.25 s, 0.5 s, 1 s or 2 s | the limit | the limit |
+
+The setting is stored under a new key, `steam_controller_rumble_limit` (it was
+`steam_controller_rumble_hold`). The old default was written into the stored settings
+(`PcView` calls `PreferenceManager.setDefaultValues` on a first launch, and the settings screen
+stores a list's default when it is shown), so a stored 0.5 s cannot be told from a choice, and
+under the old key the new default would have reached almost nobody who already has the app.
+The price: a limit someone had chosen is not carried over and has to be chosen again.
+
+What this can make worse: on a host that never sends the zero (the DualSense case above, whose
+cause on the host was never found) the pads now buzz for up to 60 s after such an event, until
+a limit is chosen in Settings again.
+
+The behaviour follows Nightjar (RamazanKara's client in the Rubylight repository,
+GPL-3.0-only: `SteamControllerBleDriver.rumble`, `SteamController2026Driver.RUMBLE_LIMIT_MS`,
+Rubylight commits 6e6d8f0166, 89f6fbbf20, 5d38481031 and ae700b45ac). Nightjar has no setting
+for it; the limit setting here is this fork's.
+
+Harnesses: `test_steam_usb.py` (114 checks) and `test_steam_ble.py` (226), each with the hold
+limit a fresh install runs with (read from `preferences.xml`, which must agree with
+`PreferenceConfiguration`): one ordinary rumble command is still sent again after 2 s, the
+host's zero stops it at once, a silent host is cut off at 60 s, the end of the stream stops a
+rumble that is running, one of Steam's 0x80 reports is still held 0.5 s and is never
+interrupted while Steam keeps sending it, and a chosen limit of 2 s ends both kinds. The pulse
+train method ("Bluetooth rumble method") shares the same deadline and has no case of its own.
+No controller and no host were used. To check on hardware: a game that holds a steady rumble
+for some seconds (it used to stop after half a second), on each of the three links, and that
+it stops when the game stops it and when the stream ends.
+
 ## Bluetooth hardware regression follow-up
 
 The fork.92 Galaxy XR test recorded successful MTU negotiation and notifications, but setup
@@ -218,6 +284,72 @@ They cannot establish physical Bluetooth compatibility. Retest on the affected d
    default controller behavior returns.
 4. Test rumble/haptics separately. Existing feature-command haptic conversion remains in place;
    physical haptic behavior is not established by the input-path fix.
+
+### After 20.7.0: Bluetooth notification hygiene (not tested on hardware)
+
+Up to 20.7.0 the driver subscribed to every notify characteristic in `0x100f6c75..7c` and never
+turned a subscription off. A bonded Bluetooth LE device keeps its subscription settings (the
+client configuration descriptors) across connections, so after the first stream the controller
+had all eight switched on for this device for good, including the two that Nightjar names as
+the lizard mode mouse (`75`, report 0x40 by the id mapping above) and keyboard (`76`, report
+0x41) reports. Nightjar (RamazanKara, GPL-3.0-only, `SteamControllerBleDriver`) subscribes to
+state and battery only, turns its subscriptions off when it stops, and reports that this fixed
+a controller that lost lizard mode after a disconnect and reconnect (Rubylight 141f621455;
+their finding, not reproduced here).
+
+What changed, in `SteamControllerBle`:
+
+- **Subscriptions.** With a 0x45/0x47 state characteristic present, only what the driver reads
+  is subscribed, in this order: the selected state characteristic (`7c`, else `7a`), battery
+  (`78`) and the 0x44 haptic acknowledgement (`79`, counted in the 10 s haptic summary). Not
+  subscribed any more: `75`, `76`, `77` (report 0x42), `7b` (report 0x46) and the state layout
+  that was not selected; the driver never decoded any of them. The connect log line is now
+  `subscribing to 3 of 8 notify characteristics`. Firmware with neither `7a` nor `7c` (the
+  "legacy range" of the first hardware test) is unchanged: which characteristic carries state
+  there is unknown, so the whole range is still subscribed.
+- **Fallback.** The announcement is unchanged (as soon as the subscriptions and the setup are
+  done). If no full-size state report has arrived by then and none arrives within 1 s
+  (`FIRST_STATE_REPORT_MS`), the rest of the range is subscribed as well, which is what 20.7.0
+  did from the start, with the warning `no state report within 1000 ms of setup; subscribing to
+  the other 5 notify characteristics as well`. That line in a stream log means the narrowed list
+  did not deliver on that controller: report it.
+- **Stop.** Behind the motors-off and the two restore commands, in the same queue, `stop()`
+  writes "notifications off" for every characteristic the link subscribed (state, battery,
+  acknowledgement, plus the fallback's), then for the rest of the range, which clears what
+  earlier builds left switched on. The link closes from the last completion; the forced close
+  comes 600 ms after `stop()` instead of 400 ms when there are such writes (`stop()` itself
+  returns at once, as before). On a link that drops instead of being stopped nothing can be
+  written; the next orderly stop clears the range.
+- **Subscription writes are optional work.** After setup they go through the write queue, one
+  GATT operation at a time. One the stack refuses is retried for 250 ms and then dropped with
+  the others queued behind it; one that completes with an error is logged and skipped. Neither
+  recycles the link.
+- **Self-repair.** Since `stop()` now turns subscriptions off on the controller, a driver of an
+  earlier stream that stops late (Android destroys the old activity after the next stream has
+  started) would silence the new stream's link, the same way its restore commands already
+  bring lizard mode back until the next keep-alive. The keep-alive therefore also watches the
+  state reports: after two keep-alives (2 s) without one it writes the link's subscriptions
+  again, with the same values, and repeats while the link stays silent (`no state report for
+  2000 ms; writing this link's 3 subscriptions again`, logged once per link). Over Bluetooth
+  the controller sends a state report every connection interval, so this should not run in
+  normal use.
+
+Left alone on purpose: the firmware watchdog (setting 71) and the lizard on/off writes, where
+Nightjar and this driver chose differently and only hardware can settle it; and Nightjar's
+"announce only after the first state report, then retry on the other state characteristic and
+recycle the link". Here the controller is announced as before, because the existing checks pin
+that order and a link that is silent for a moment must not be recycled into a reconnect loop.
+
+Regression checks (`tools/regression/test_steam_ble.py`, `subscriptionHygiene`): the
+subscription list and its order with both state layouts offered, the legacy range, the fallback
+(armed only without a state report, one write at a time behind the setup writes, once per link,
+link and announcement kept), the stop sequence and its order (restores first, own subscriptions,
+then the rest of the range; close from the last completion; 600 ms and 400 ms forced close),
+a stop during setup, refused and failed subscription writes during a stream and during stop,
+and the keep-alive rewrite. None of this says anything about the firmware: what to look for on
+hardware is (1) `subscribing to 3 of 8`, no fallback or rewrite warning, and input, battery
+and haptics working as before; (2) after a stream, the controller working as keyboard/mouse
+again, also after switching it off and on; (3) a second stream connecting as fast as the first.
 
 ### fork.97: haptics over the output characteristics
 
@@ -346,6 +478,109 @@ The link logs its configuration at setup (`haptics: 0x82 gain boost +6 dB (ceili
 pulse on-time x2.0, master gain setting 76=+6 dB`) and the 10 s summary counts the rewritten
 reports (`boosted x52`). Suggested order on the headset: master gain +12 alone (if it works,
 done); otherwise boost +6 with pulse 2x, then adjust each to taste.
+
+### After 20.7.0: a pad move leaves ahead of the button state of the same sample (not tested on hardware)
+
+This is about the links that forward every sample as it arrives: the USB cable, the puck, and
+Bluetooth with pad pacing switched off. Bluetooth with pad pacing (the default) is unchanged;
+there the worker already sends a state right behind a pad packet (20.6.2).
+
+One controller sample carries the buttons, sticks and triggers and both pads. It used to leave
+as the state first and the pad packets after it. The host makes a virtual-controller report of
+every packet. When a button, a stick or a trigger changed in the same sample in which a pad
+moved or was lifted, the host therefore wrote a report with the new buttons and the old pad
+position and, some tens of microseconds later, a second one with the new pad position: the
+pad's whole step over a tiny time step. Steam's trackball mode divides the one by the other and
+reads a very high speed. (The harness has had the same mechanism on its host model since
+20.6.2: "the same state sent just ahead of a step makes that step read N times too fast".)
+A stick that is being moved or a trigger that is travelling changes the state on nearly every
+sample, so this is not a rare case.
+
+The order within a sample is now the one Nightjar uses (RamazanKara's client in the Rubylight
+repository, `AbstractSteamController2026Driver.handleInputPayload`, Rubylight commits
+7327a4ca98 and bcd2710919, GPL-3.0-only):
+
+1. the MOVE or UP of each pad that was already touched;
+2. the state, when it changed (an unchanged state is still not sent);
+3. the DOWN of each pad that is touched for the first time, and only then does the pad count as
+   touched, so a link loss in between cannot release a touch the host never saw.
+
+A first touch has no previous position on the host, so it gives no step either way; it stays
+behind the state as before. Nothing else changes: the same packets are sent, a resting finger
+and an unchanged state are still skipped, and the release on link loss is as it was.
+
+What carries the order to the host: both packet kinds use the controller's own ENet channel,
+the vendored ENet sends its queue in the order it was filled (reliable and unreliable alike),
+and a Vibepollo host (`src/input.cpp`) joins only neighbouring packets of the same kind in its
+input queue, so it does not move a state past a pad packet. One limit remains, only while the
+client's send queue is backed up: common-c folds a later state with the same buttons into one
+that is still waiting, which may sit ahead of a pad packet queued in between. A pad MOVE is an
+unreliable packet as before; one that is lost is replaced by the next.
+
+Harnesses: `test_steam_pad_smoothing.py` (88 checks; the input class without pacing: a button
+change with a move, with a lift, with a first touch, a pad-only and a state-only sample, both
+pads at once, split pads), `test_steam_usb.py` (113; the same through the cable's 0x42 report
+and the puck's timestamped 0x47 frame) and `test_steam_ble.py` (221; a Bluetooth notification
+with pad pacing off). No host and no controller were used: whether a pad that read fast on the
+cable or the puck reads normally now has to be tried on hardware (trackball mode, a pad swipe
+while a stick is held or a trigger is pulled).
+
+### After 20.7.0: input is released when the stream loses focus (not tried on hardware)
+
+Android stops delivering an ordinary gamepad's events to a window that lost focus. The two in-app
+Steam Controller drivers (Bluetooth, and the puck or cable) read the controller themselves, so
+nothing stopped them: with the game menu, a system dialog, the notification shade or another app
+in front, buttons, sticks, pads and gyro kept reaching the host, a button held across the change
+stayed held, and the host's rumble kept playing.
+
+`ControllerHandler.setStreamFocus()` now does what the desktop client's
+`SteamControllerHost::notifyWindowFocus()` does. It is called from `Game.onWindowFocusChanged()`.
+
+- **Focus lost**, for every controller fed by one of the two drivers: a neutral state, a
+  `LI_TOUCH_EVENT_CANCEL_ALL` for touchpad 0 and for touchpad 1, a zero gyro sample when the host
+  has gyro enabled (it keeps the last sample alive, so an always-on gyro mapping would keep
+  turning), and `rumble(0, 0)` to the driver, the same motors-off the stream end uses. A
+  controller the host has not been told about yet gets no packets.
+- **While unfocused** the handler drops the drivers' state, touch and motion reports, and does not
+  pass the host's rumble or Steam haptic reports on to them. Battery, firmware attributes and the
+  host's settings writes still pass. The check sits under the same lock as the reports, so a
+  report already being sent finishes before the neutral state and none can land behind it.
+- **Focus back**: the handler asks each driver to replay (`requestInputReplay()`, a flag, like the
+  desktop's `requestInputReset()`). The driver's next state report forgets what it last sent and
+  so resends the state and a DOWN for every finger resting on a pad, whether it was held across
+  the change or put down meanwhile. The motion sample goes out with every report anyway.
+
+What counts as focus: the stream window's own focus, or the external display control activity's
+while the stream is driven from there (that activity holds the focus and forwards its input to
+the stream, so the stream window itself is unfocused for the whole session). On the Android XR
+stereo screen (`StreamContainer.isXrStereoInUse()`, from the request for Full Space on) the
+stream always counts as focused: the app window is hidden there by default and what its focus
+does in that mode has not been established on a headset (docs/XR_STEREO.md), so in that mode
+the drivers behave as before this change, the game menu included. The app has no
+"keep controller input in the background" setting, and this change adds none, so a Steam
+Controller now also stops in picture-in-picture and in split screen while the other app is
+focused, as an ordinary gamepad always did.
+
+Left as it was: ordinary Android gamepads, and the other driver-fed controllers (USB Xbox, Switch
+Pro), which have no replay. Rumble is not resumed when focus returns; it restarts with the host's
+next rumble update (a replay could buzz for a rumble the host never stopped, which is what the
+rumble hold limit exists for). No extra stop is written for the pad haptic reports (0x81 pulses,
+0x82 commands, 0x83 to 0x85): what Steam sends there are short effects, and one already written
+plays out.
+
+Stopping rumble and haptics on focus loss follows RamazanKara's Nightjar (GPL-3.0-only), which
+gates its controller input and pauses rumble while its stream is unfocused.
+
+To check on hardware: hold a button and a pad, open the game menu, and confirm in Steam's
+controller test that both release and nothing moves; close the menu with the finger still on the
+pad and confirm the pad and the button are back without lifting; rumble stops when the menu opens;
+on the Galaxy XR, confirm the flat stream panel keeps focus in normal play (if it does not, the
+Steam Controller now goes quiet there, as an ordinary gamepad does; the stereo screen is exempt,
+see above). The stream
+log has a line for each change: `Steam Controller input released: the stream lost focus` and
+`Steam Controller input resumed: the stream has focus again`. Harness:
+`tools/regression/test_controller_focus.py`, plus the replay checks in `test_steam_usb.py` and
+`test_steam_pad_smoothing.py`.
 
 ### 20.6.4: a late packet no longer makes the pad read fast (not yet confirmed on hardware)
 
