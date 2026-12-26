@@ -489,11 +489,20 @@ public final class SteamControllerUsb {
         }
 
         @Override public void rumble(short low, short high) {
-            steamHaptic(new byte[]{(byte) 0x80, 0, 0, 0, (byte) low, (byte) (low >> 8),
-                    0, (byte) high, (byte) (high >> 8), 0});
+            output(new byte[]{(byte) 0x80, 0, 0, 0, (byte) low, (byte) (low >> 8),
+                    0, (byte) high, (byte) (high >> 8), 0}, true);
         }
 
-        @Override public synchronized void steamHaptic(byte[] report) {
+        @Override public void steamHaptic(byte[] report) {
+            output(report, false);
+        }
+
+        /**
+         * @param ordinaryRumble the host's plain rumble as a 0x80 report. The host sends it only
+         *                       when the value changes, so it is re-sent until the host's zero
+         *                       (or the hold limit); Steam's own 0x80 keeps the short hold.
+         */
+        private synchronized void output(byte[] report, boolean ordinaryRumble) {
             if (stopped || !connected || report == null || report.length == 0 ||
                     report.length != outputSize(report[0] & 0xff)) return;
             int id = report[0] & 0xff;
@@ -503,7 +512,7 @@ public final class SteamControllerUsb {
             if ((copy[0] & 0xff) == 0x80) {
                 outputHandler.removeCallbacks(rumbleTick);
                 repeatingRumble = stopKey(copy) >= 0 ? null : copy;
-                rumbleDeadline = rumbleHoldMs == 0 ? Long.MAX_VALUE : SystemClock.uptimeMillis() + rumbleHoldMs;
+                rumbleDeadline = SystemClock.uptimeMillis() + rumbleHoldMs(rumbleHoldMs, ordinaryRumble);
                 if (repeatingRumble != null) outputHandler.postDelayed(rumbleTick, 40);
             }
             enqueue(copy);

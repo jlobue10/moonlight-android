@@ -141,8 +141,6 @@ public class SteamControllerBle extends SteamControllerInput {
      */
     private static final int RUMBLE_REFRESH_MS = 100;
     private static final int RUMBLE_TRAIN_MS = 150;
-    /** Hold limit of 0 means "until the host says stop" (the pre-fork.14 behaviour). */
-    public static final int RUMBLE_HOLD_UNLIMITED = 0;
     /** Rumble methods (steam_controller_rumble_method preference). */
     public static final int RUMBLE_METHOD_RUMBLE_CMD = 0;
     public static final int RUMBLE_METHOD_PULSES = 1;
@@ -179,7 +177,7 @@ public class SteamControllerBle extends SteamControllerInput {
 
     private final Context context;
     private final BluetoothDevice device;
-    private final int rumbleHoldMs;
+    private final int rumbleHoldMs;   // the hold limit setting; 0 = until the host stops it (see rumbleHoldMs())
     private final int rumbleMethod;
     // Diagnostic haptic preferences: dB added to the host's 0x82 gain byte, percent applied to
     // the on-time of the host's 0x81 pulses, and the haptic master gain setting (0 = not written).
@@ -1760,11 +1758,12 @@ public class SteamControllerBle extends SteamControllerInput {
                 return;
             }
             rumbleReport = null;
-            // Every host update, even a repeat of the same value, restarts the hold window. Hosts
-            // that forward Steam's UI haptics on a DualSense have been seen to never send the
-            // matching "motors off", so without a limit the pads would buzz until the next event.
-            rumbleDeadline = rumbleHoldMs == RUMBLE_HOLD_UNLIMITED
-                    ? Long.MAX_VALUE : SystemClock.uptimeMillis() + rumbleHoldMs;
+            // Every host update, even a repeat of the same value, restarts the hold window. A
+            // host sends an ordinary rumble only when its value changes, so without a chosen
+            // limit it is re-sent until the host's zero, RUMBLE_LIMIT_MS at most. The limit is
+            // for hosts that forward Steam's UI haptics on a DualSense and have been seen to
+            // never send the matching "motors off": there the pads buzz until the next event.
+            rumbleDeadline = SystemClock.uptimeMillis() + rumbleHoldMs(rumbleHoldMs, true);
             rumbleActive = true;
             rumbleRefresh.run();
         });
@@ -1987,8 +1986,8 @@ public class SteamControllerBle extends SteamControllerInput {
             long now = SystemClock.uptimeMillis();
             boolean chainRunning = rumbleActive && rumbleReport != null;
             rumbleReport = r;
-            rumbleDeadline = rumbleHoldMs == RUMBLE_HOLD_UNLIMITED
-                    ? Long.MAX_VALUE : now + rumbleHoldMs;
+            // Steam sends its own 0x80 again while its rumble lasts: the short hold stays.
+            rumbleDeadline = now + rumbleHoldMs(rumbleHoldMs, false);
             rumbleActive = true;
             if (chainRunning && now - lastRumbleWriteMs < RUMBLE_CMD_MIN_GAP_MS) {
                 // Steam re-sends every 40-50 ms itself; writing on every one of those

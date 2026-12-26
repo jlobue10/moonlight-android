@@ -69,7 +69,11 @@ public class PreferenceConfiguration {
     private static final String STEAM_CONTROLLER_MOTION_PREF_STRING = "checkbox_steam_controller_motion";
     private static final String STEAM_CONTROLLER_SPLIT_PADS_PREF_STRING = "checkbox_steam_controller_split_pads";
     private static final String STEAM_CONTROLLER_GRIPS_PREF_STRING = "steam_controller_grips";
-    private static final String STEAM_CONTROLLER_RUMBLE_HOLD_PREF_STRING = "steam_controller_rumble_hold";
+    // Until 20.7.0 this was "steam_controller_rumble_hold" with a default of 0.5 s. That default was
+    // written into the stored settings (by PcView's setDefaultValues on a first launch, by the
+    // settings screen when it is shown), so a stored 0.5 s could not be told from a choice; the
+    // new default (until the host stops it) therefore lives under a new key.
+    private static final String STEAM_CONTROLLER_RUMBLE_HOLD_PREF_STRING = "steam_controller_rumble_limit";
     private static final String STEAM_CONTROLLER_RUMBLE_METHOD_PREF_STRING = "steam_controller_rumble_method";
     private static final String STEAM_CONTROLLER_HAPTIC_BOOST_PREF_STRING = "steam_controller_haptic_boost";
     private static final String STEAM_CONTROLLER_HAPTIC_PULSE_SCALE_PREF_STRING = "steam_controller_haptic_pulse_scale";
@@ -283,7 +287,7 @@ public class PreferenceConfiguration {
     public boolean steamControllerMotion;   // forward its gyro/accel to the host
     public boolean steamControllerSplitPads; // both pads as halves of one DualShock-style touchpad
     public String steamControllerGrips;      // paddles | ds4 | off
-    public String steamControllerRumbleHold; // milliseconds, "0" = until the host says stop
+    public String steamControllerRumbleHold; // milliseconds, "0" = until the host stops it (60 s at most)
     public String steamControllerRumbleMethod; // "rumble" (firmware rumble command) or "pulse" (pulse trains)
     public String steamControllerHapticBoost;      // dB added to Steam's pad click/tick gain, "0" = as sent
     public String steamControllerHapticPulseScale; // percent of Steam's pad slide pulse on-time, "100" = as sent
@@ -992,7 +996,7 @@ private static int getFramePacingValue(Context context) {
         config.steamControllerMotion = prefs.getBoolean(STEAM_CONTROLLER_MOTION_PREF_STRING, true);
         config.steamControllerSplitPads = prefs.getBoolean(STEAM_CONTROLLER_SPLIT_PADS_PREF_STRING, true);
         config.steamControllerGrips = prefs.getString(STEAM_CONTROLLER_GRIPS_PREF_STRING, "paddles");
-        config.steamControllerRumbleHold = prefs.getString(STEAM_CONTROLLER_RUMBLE_HOLD_PREF_STRING, "500");
+        config.steamControllerRumbleHold = prefs.getString(STEAM_CONTROLLER_RUMBLE_HOLD_PREF_STRING, "0");
         config.steamControllerRumbleMethod = prefs.getString(STEAM_CONTROLLER_RUMBLE_METHOD_PREF_STRING, "rumble");
         config.steamControllerHapticBoost = prefs.getString(STEAM_CONTROLLER_HAPTIC_BOOST_PREF_STRING, "0");
         config.steamControllerHapticPulseScale = prefs.getString(STEAM_CONTROLLER_HAPTIC_PULSE_SCALE_PREF_STRING, "100");

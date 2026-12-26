@@ -19,6 +19,19 @@ public abstract class SteamControllerInput extends AbstractController {
     public static final int GRIPS_PADDLES = 0;
     public static final int GRIPS_DS4 = 1;
     public static final int GRIPS_OFF = 2;
+    /**
+     * How long an ordinary rumble (the host's low and high motor values) is kept going without
+     * another word from the host when no hold limit is chosen. Hosts send it only when the value
+     * changes, so it has to last until their zero; a host that falls silent never sends that
+     * zero. 60 s is what ControllerHandler gives every other controller's vibration.
+     */
+    public static final int RUMBLE_LIMIT_MS = 60_000;
+    /**
+     * The same for one of Steam's own 0x80 rumble reports (LI_CCAP_STEAM_HAPTIC). Steam sends
+     * those again every 40 to 50 ms for as long as its rumble lasts, so a short hold loses
+     * nothing and a lost zero is over quickly.
+     */
+    public static final int STEAM_RUMBLE_HOLD_MS = 500;
     protected final boolean motionEnabled;
     protected final boolean splitPads;
     private final int gripsMode;
@@ -194,6 +207,19 @@ public abstract class SteamControllerInput extends AbstractController {
                 | MoonBridge.LI_CCAP_STEAM_HAPTIC | MoonBridge.LI_CCAP_SC26_BUTTONS | MoonBridge.LI_CCAP_STEAM_ATTRIBUTES
                 | (motionEnabled ? (MoonBridge.LI_CCAP_GYRO | MoonBridge.LI_CCAP_ACCEL) : 0));
         supportedButtonFlags = SUPPORTED_BUTTONS;
+    }
+
+    /**
+     * How long a rumble is re-sent to the controller after the host's last word on it.
+     *
+     * @param holdLimitMs the "Rumble hold limit" setting; 0 = until the host stops it
+     * @param ordinary    the host's plain rumble, not one of Steam's own 0x80 reports
+     */
+    protected static int rumbleHoldMs(int holdLimitMs, boolean ordinary) {
+        if (holdLimitMs > 0) {
+            return holdLimitMs;
+        }
+        return ordinary ? RUMBLE_LIMIT_MS : STEAM_RUMBLE_HOLD_MS;
     }
 
     /** Sends an UP for every pad touch the host still thinks is down; both transports call this on link loss. */
