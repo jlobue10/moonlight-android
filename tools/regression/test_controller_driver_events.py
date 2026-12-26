@@ -68,6 +68,8 @@ public class DriverEvents {
  final Connection conn=new Connection();
  final ConcurrentHashMap<Integer,UsbDeviceContext> usbDeviceContexts=new ConcurrentHashMap<>();
  int assignments;
+ // The stream keeps its focus here; test_controller_focus.py runs the production gate.
+ boolean suppressedForFocus(GenericControllerContext c){return false;}
  void assignControllerNumberIfNeeded(GenericControllerContext context){
   if(context.assignedControllerNumber)return;
   ++assignments;context.controllerNumber=5;context.assignedControllerNumber=true;conn.sendControllerArrivalEvent((byte)5);

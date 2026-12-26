@@ -70,6 +70,8 @@ public class MotionRegression {
  final SensorManager deviceSensorManager=new SensorManager();
  final Connection conn=new Connection();
  SensorEventListener createSensorListener(short id,byte type,boolean local){return new SensorEventListener(){};}
+ // The stream keeps its focus here; test_controller_focus.py runs the production gate.
+ boolean suppressedForFocus(InputDeviceContext c){return false;}
  static int failures;
  static void check(boolean ok,String message){System.out.println((ok?"PASS ":"FAIL ")+message);if(!ok)++failures;}
 '''

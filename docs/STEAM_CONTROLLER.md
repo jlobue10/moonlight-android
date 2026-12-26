@@ -525,6 +525,63 @@ with pad pacing off). No host and no controller were used: whether a pad that re
 cable or the puck reads normally now has to be tried on hardware (trackball mode, a pad swipe
 while a stick is held or a trigger is pulled).
 
+### After 20.7.0: input is released when the stream loses focus (not tried on hardware)
+
+Android stops delivering an ordinary gamepad's events to a window that lost focus. The two in-app
+Steam Controller drivers (Bluetooth, and the puck or cable) read the controller themselves, so
+nothing stopped them: with the game menu, a system dialog, the notification shade or another app
+in front, buttons, sticks, pads and gyro kept reaching the host, a button held across the change
+stayed held, and the host's rumble kept playing.
+
+`ControllerHandler.setStreamFocus()` now does what the desktop client's
+`SteamControllerHost::notifyWindowFocus()` does. It is called from `Game.onWindowFocusChanged()`.
+
+- **Focus lost**, for every controller fed by one of the two drivers: a neutral state, a
+  `LI_TOUCH_EVENT_CANCEL_ALL` for touchpad 0 and for touchpad 1, a zero gyro sample when the host
+  has gyro enabled (it keeps the last sample alive, so an always-on gyro mapping would keep
+  turning), and `rumble(0, 0)` to the driver, the same motors-off the stream end uses. A
+  controller the host has not been told about yet gets no packets.
+- **While unfocused** the handler drops the drivers' state, touch and motion reports, and does not
+  pass the host's rumble or Steam haptic reports on to them. Battery, firmware attributes and the
+  host's settings writes still pass. The check sits under the same lock as the reports, so a
+  report already being sent finishes before the neutral state and none can land behind it.
+- **Focus back**: the handler asks each driver to replay (`requestInputReplay()`, a flag, like the
+  desktop's `requestInputReset()`). The driver's next state report forgets what it last sent and
+  so resends the state and a DOWN for every finger resting on a pad, whether it was held across
+  the change or put down meanwhile. The motion sample goes out with every report anyway.
+
+What counts as focus: the stream window's own focus, or the external display control activity's
+while the stream is driven from there (that activity holds the focus and forwards its input to
+the stream, so the stream window itself is unfocused for the whole session). On the Android XR
+stereo screen (`StreamContainer.isXrStereoInUse()`, from the request for Full Space on) the
+stream always counts as focused: the app window is hidden there by default and what its focus
+does in that mode has not been established on a headset (docs/XR_STEREO.md), so in that mode
+the drivers behave as before this change, the game menu included. The app has no
+"keep controller input in the background" setting, and this change adds none, so a Steam
+Controller now also stops in picture-in-picture and in split screen while the other app is
+focused, as an ordinary gamepad always did.
+
+Left as it was: ordinary Android gamepads, and the other driver-fed controllers (USB Xbox, Switch
+Pro), which have no replay. Rumble is not resumed when focus returns; it restarts with the host's
+next rumble update (a replay could buzz for a rumble the host never stopped, which is what the
+rumble hold limit exists for). No extra stop is written for the pad haptic reports (0x81 pulses,
+0x82 commands, 0x83 to 0x85): what Steam sends there are short effects, and one already written
+plays out.
+
+Stopping rumble and haptics on focus loss follows RamazanKara's Nightjar (GPL-3.0-only), which
+gates its controller input and pauses rumble while its stream is unfocused.
+
+To check on hardware: hold a button and a pad, open the game menu, and confirm in Steam's
+controller test that both release and nothing moves; close the menu with the finger still on the
+pad and confirm the pad and the button are back without lifting; rumble stops when the menu opens;
+on the Galaxy XR, confirm the flat stream panel keeps focus in normal play (if it does not, the
+Steam Controller now goes quiet there, as an ordinary gamepad does; the stereo screen is exempt,
+see above). The stream
+log has a line for each change: `Steam Controller input released: the stream lost focus` and
+`Steam Controller input resumed: the stream has focus again`. Harness:
+`tools/regression/test_controller_focus.py`, plus the replay checks in `test_steam_usb.py` and
+`test_steam_pad_smoothing.py`.
+
 ### 20.6.4: a late packet no longer makes the pad read fast (not yet confirmed on hardware)
 
 Hardware result for 20.6.3 (PR #173, 2026-12-03, the same Galaxy Tab, this time on the local

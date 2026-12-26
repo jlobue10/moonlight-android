@@ -287,6 +287,8 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         super.onWindowFocusChanged(hasFocus);
         if (isGameInstanceAvailable()) {
             Game.instance.handleFocusChange(hasFocus);
+            // This window's focus counts as the stream's for the Steam Controller drivers.
+            Game.instance.updateControllerFocus();
         } else {
             finish();
         }

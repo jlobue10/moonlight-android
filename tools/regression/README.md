@@ -33,6 +33,13 @@ boundaries. See each script for the exact boundary being replaced.
   publishing before stop cleans up. `--baseline` reads HEAD.
 - `test_controller_feedback_stop.py`: admitted rumble, Steam haptics/settings, sensor
   configuration and LED scheduling finish before stop cleans up device resources.
+- `test_controller_focus.py`: stream focus for the in-app Steam Controller drivers; the
+  production input class reporting into the production handler methods. Losing focus sends
+  a neutral state, cancels both pads' contacts, zeroes the gyro and stops the motors, behind
+  any report in flight; nothing is forwarded or played while unfocused; the first report
+  after the regain resends the held state and a DOWN for a resting finger (with and without
+  pad pacing); other driver-fed controllers are unaffected; the external display control
+  activity's focus counts as the stream's. Window focus itself needs a device.
 - `test_controller_motion.py`: actual motion rate handling; SensorManager cap, driver-fed
   250 Hz, burst-tolerant decimation with the production constants.
 - `test_steam_pad_smoothing.py`: Bluetooth trackpad pacing; the planner in virtual
