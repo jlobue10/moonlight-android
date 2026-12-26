@@ -347,6 +347,52 @@ pulse on-time x2.0, master gain setting 76=+6 dB`) and the 10 s summary counts t
 reports (`boosted x52`). Suggested order on the headset: master gain +12 alone (if it works,
 done); otherwise boost +6 with pulse 2x, then adjust each to taste.
 
+### After 20.7.0: a pad move leaves ahead of the button state of the same sample (not tested on hardware)
+
+This is about the links that forward every sample as it arrives: the USB cable, the puck, and
+Bluetooth with pad pacing switched off. Bluetooth with pad pacing (the default) is unchanged;
+there the worker already sends a state right behind a pad packet (20.6.2).
+
+One controller sample carries the buttons, sticks and triggers and both pads. It used to leave
+as the state first and the pad packets after it. The host makes a virtual-controller report of
+every packet. When a button, a stick or a trigger changed in the same sample in which a pad
+moved or was lifted, the host therefore wrote a report with the new buttons and the old pad
+position and, some tens of microseconds later, a second one with the new pad position: the
+pad's whole step over a tiny time step. Steam's trackball mode divides the one by the other and
+reads a very high speed. (The harness has had the same mechanism on its host model since
+20.6.2: "the same state sent just ahead of a step makes that step read N times too fast".)
+A stick that is being moved or a trigger that is travelling changes the state on nearly every
+sample, so this is not a rare case.
+
+The order within a sample is now the one Nightjar uses (RamazanKara's client in the Rubylight
+repository, `AbstractSteamController2026Driver.handleInputPayload`, Rubylight commits
+7327a4ca98 and bcd2710919, GPL-3.0-only):
+
+1. the MOVE or UP of each pad that was already touched;
+2. the state, when it changed (an unchanged state is still not sent);
+3. the DOWN of each pad that is touched for the first time, and only then does the pad count as
+   touched, so a link loss in between cannot release a touch the host never saw.
+
+A first touch has no previous position on the host, so it gives no step either way; it stays
+behind the state as before. Nothing else changes: the same packets are sent, a resting finger
+and an unchanged state are still skipped, and the release on link loss is as it was.
+
+What carries the order to the host: both packet kinds use the controller's own ENet channel,
+the vendored ENet sends its queue in the order it was filled (reliable and unreliable alike),
+and a Vibepollo host (`src/input.cpp`) joins only neighbouring packets of the same kind in its
+input queue, so it does not move a state past a pad packet. One limit remains, only while the
+client's send queue is backed up: common-c folds a later state with the same buttons into one
+that is still waiting, which may sit ahead of a pad packet queued in between. A pad MOVE is an
+unreliable packet as before; one that is lost is replaced by the next.
+
+Harnesses: `test_steam_pad_smoothing.py` (88 checks; the input class without pacing: a button
+change with a move, with a lift, with a first touch, a pad-only and a state-only sample, both
+pads at once, split pads), `test_steam_usb.py` (113; the same through the cable's 0x42 report
+and the puck's timestamped 0x47 frame) and `test_steam_ble.py` (221; a Bluetooth notification
+with pad pacing off). No host and no controller were used: whether a pad that read fast on the
+cable or the puck reads normally now has to be tried on hardware (trackball mode, a pad swipe
+while a stick is held or a trigger is pulled).
+
 ### 20.6.4: a late packet no longer makes the pad read fast (not yet confirmed on hardware)
 
 Hardware result for 20.6.3 (PR #173, 2026-12-03, the same Galaxy Tab, this time on the local

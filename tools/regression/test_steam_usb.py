@@ -66,9 +66,11 @@ public class UsbRegression {
  static void realUnit(UsbDeviceConnection io){io.replies.put(0x83,hex("01831e010213000002000000000a2ef9d26804e3854d6a094a0000000ba00f0000"));io.replies.put(0xF200,hex("01f22900e3854d6a4a0000003236653166376566313935350000000046584139393632343033373837000000"));io.replies.put(0xAE01,hex("01ae140146584139393632343033373837000000000000"));io.replies.put(0xAE00,hex("01ae14004d584132473632333036354434000000000000"));}
  static class Events implements UsbDriverListener {
   List<Integer> added=new java.util.concurrent.CopyOnWriteArrayList<>(),removed=new java.util.concurrent.CopyOnWriteArrayList<>();List<float[]> touch=new ArrayList<>(),motion=new ArrayList<>();int states,flags,battery=-1,percent=-1;float lx,ly,lt,rt;
-  public void reportControllerState(int i,int f,float x,float y,float rx,float ry,float l,float r){states++;flags=f;lx=x;ly=y;lt=l;rt=r;}
+  // Every packet in the order it was handed over: "S" a state ("Sa" with A held), "D1"/"M1"/"U1" a pad event on that touchpad.
+  List<String> order=new java.util.concurrent.CopyOnWriteArrayList<>();
+  public void reportControllerState(int i,int f,float x,float y,float rx,float ry,float l,float r){order.add((f&ControllerPacket.A_FLAG)!=0?"Sa":"S");states++;flags=f;lx=x;ly=y;lt=l;rt=r;}
   public void reportControllerMotion(int i,byte t,float x,float y,float z){motion.add(new float[]{i,t,x,y,z});}
-  public void reportControllerTouch(int i,byte pad,byte event,int ptr,float x,float y,float p){touch.add(new float[]{i,pad,event,ptr,x,y,p});}
+  public void reportControllerTouch(int i,byte pad,byte event,int ptr,float x,float y,float p){order.add((event==MoonBridge.LI_TOUCH_EVENT_DOWN?"D":event==MoonBridge.LI_TOUCH_EVENT_UP?"U":"M")+pad);touch.add(new float[]{i,pad,event,ptr,x,y,p});}
   public void reportControllerBattery(int i,byte s,byte p){battery=s;percent=p&255;}
   List<SteamControllerAttributes> attrs=new java.util.concurrent.CopyOnWriteArrayList<>();
   public void reportControllerSteamAttributes(int i,SteamControllerAttributes a){attrs.add(a);}
@@ -184,6 +186,23 @@ public class UsbRegression {
   check(recoverEvents.attrs.size()==1&&recoverIo.gets.size()==4&&((AbstractController)recoverSlot).getSteamAttributes()==recoverEvents.attrs.get(0),"the first successful keep-alive after setup failure reads and forwards attributes");
   int recoveredReads=recoverIo.gets.size();SystemClock.now+=1000;Handler.runReady();
   check(recoverIo.gets.size()==recoveredReads,"later successful keep-alives do not repeat the attribute queries");close(recover);
+  // The order inside one sample, on the cable (0x42) and the puck (timestamped 0x47). The host makes
+  // a report of every packet: a pad's MOVE or UP must leave ahead of the sample's state, a DOWN behind it.
+  for(int id:new int[]{0x42,0x47}){
+   String link=id==0x42?"cable 0x42":"puck 0x47";int n=id==0x42?54:46,pad=id==0x47?20:18;
+   UsbDeviceConnection orderIo=new UsbDeviceConnection();Events oe=new Events();SteamControllerUsb od=make(id==0x42?wired:new UsbDevice(),orderIo,oe);od.start();Object os=slot(od,id==0x42?0:2);
+   byte[] r=state(id);input(os,r,n);Handler.runReady();
+   check(oe.order.equals(List.of("Sa","D0","D1")),link+": the first report's state leaves ahead of the touches it comes with "+oe.order);
+   oe.order.clear();r[2]^=1;put16(r,pad+6,20000);input(os,r,n);
+   check(oe.order.equals(List.of("M1","S")),link+": a button change and a pad move in one sample leave as MOVE, then state "+oe.order);
+   oe.order.clear();r[2]^=1;r[4]&=~(1<<5);input(os,r,n);
+   check(oe.order.equals(List.of("U1","Sa")),link+": a button change and a lift in one sample leave as UP, then state "+oe.order);
+   oe.order.clear();r[2]^=1;r[4]|=1<<5;put16(r,pad,-20000);input(os,r,n);
+   check(oe.order.equals(List.of("M0","S","D1")),link+": a button change, a move on one pad and a first touch on the other leave as MOVE, state, DOWN "+oe.order);
+   oe.order.clear();put16(r,pad,-10000);input(os,r,n);r[2]^=1;input(os,r,n);input(os,r,n);
+   check(oe.order.equals(List.of("M0","Sa")),link+": a pad-only sample is one MOVE, a state-only sample one state, an unchanged sample nothing "+oe.order);
+   close(od);
+  }
   // The actual service forwarders must tolerate an unbound listener and deliver to its replacement.
   UsbServiceRelay relay=new UsbServiceRelay(null);SteamControllerAttributes forwarded=new SteamControllerAttributes(MoonBridge.LI_SCATTR_TRANSPORT_USB);
   relay.reportControllerSteamAttributes(100,forwarded);relay.listener=recoverEvents;int forwardedBefore=recoverEvents.attrs.size();
